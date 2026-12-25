@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:57:05 -0600
+Subject: [PATCH] GoldLeaf: region thread guards for interaction packets,
+ watchdog stats, and level-scoped POI cache
+
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 6aa0421aadde85afac9bdf89d77a50eaef4726fe..b392da3e156ec02a3f0b96801cc36783532b0f75 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -3202,8 +3202,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             getTypeCount(this.moonrise$getEntityLookup().getAll(), e -> e.typeHolder().getRegisteredName()), // Paper - rewrite chunk system
+             0, // Folia - region threading
+             "null", // Folia - region threading
+-            this.getBlockTicks().count(),
+-            this.getFluidTicks().count(),
++            0, // GoldLeaf - region threading: avoid off-region getCurrentWorldData() NPE in getWatchdogStats
++            0, // GoldLeaf - region threading: avoid off-region getCurrentWorldData() NPE in getWatchdogStats
+             this.gatherChunkSourceStats()
+         );
+     }
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index c2b77ef3c27249b19ce70f807ff3dc5bda3b3202..2db44c3f7db64818cb427c95addf52b6a639b6ca 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1157,7 +1157,7 @@ public class ServerGamePacketListenerImpl
+         ServerLevel level = this.player.level();
+         PacketUtils.ensureRunningOnSameThread(packet, this, level);
+         BlockPos pos = packet.pos();
+-        if (this.player.isWithinBlockInteractionRange(pos, 1.0)) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos) && this.player.isWithinBlockInteractionRange(pos, 1.0)) { // GoldLeaf - region threading
+             if (level.isLoaded(pos)) {
+                 BlockState blockState = level.getBlockState(pos);
+                 boolean includeData = this.player.hasInfiniteMaterials() && packet.includeData();
+@@ -1191,7 +1191,7 @@ public class ServerGamePacketListenerImpl
+         ServerLevel level = this.player.level();
+         PacketUtils.ensureRunningOnSameThread(packet, this, level);
+         Entity entity = level.getEntityOrPart(packet.id());
+-        if (entity != null && this.player.isWithinEntityInteractionRange(entity, 3.0)) {
++        if (entity != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity) && this.player.isWithinEntityInteractionRange(entity, 3.0)) { // GoldLeaf - region threading
+             ItemStack itemStack = entity.getPickResult();
+             if (itemStack != null && !itemStack.isEmpty()) {
+                 this.tryPickItem(itemStack, null, entity, packet.includeData()); // Paper - Extend PlayerPickItemEvent API
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 29454bf04de29fa520b5a26a25017953e76b3376..d6a448d740648e655babe2d73d88b87667747e00 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -85,7 +85,7 @@ public class AcquirePoi {
+                             dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.POI_NEG_CACHE.get(level.getCurrentWorldData());
+                         final BlockPos bodyPos = body.blockPosition();
+                         Predicate<BlockPos> cacheTest = pos -> {
+-                            if (regionPoiCache.isNegativelyCached(bodyPos, pos, timestamp)) {
++                            if (regionPoiCache.isNegativelyCached(level, bodyPos, pos, timestamp)) {
+                                 return false;
+                             }
+                             AcquirePoi.JitteredLinearRetry retryMarker = batchCache.get(pos.asLong());
+@@ -123,7 +123,7 @@ public class AcquirePoi {
+                         } else {
+                             for (Pair<Holder<PoiType>, BlockPos> p : poiPositions) {
+                                 batchCache.computeIfAbsent(p.getSecond().asLong(), key -> new AcquirePoi.JitteredLinearRetry(random, timestamp));
+-                                regionPoiCache.recordUnreachable(bodyPos, p.getSecond(), timestamp);
++                                regionPoiCache.recordUnreachable(level, bodyPos, p.getSecond(), timestamp);
+                             }
+                         }
+ 

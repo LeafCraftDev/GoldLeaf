@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:51:23 -0600
+Subject: [PATCH] GoldLeaf: zero-allocation region-thread flush suspension
+
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 2e03ae73a96417f1a9f25d757137ebbbbc77d05a..3b3509d7a907652a855ba2cc4a5ee2c3ae09507a 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -473,6 +473,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
++        this.send(packet, listener, flush, false);
++    }
++
++    public void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush, final boolean deferProcessing) {
+         // Paper start - Optimize network: Handle oversized packets better
+         final boolean connected = this.isConnected();
+         if (!connected && (!this.preparing || this.disconnectionHandled.get())) {
+@@ -484,7 +488,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         // Paper start - Optimize network: zero-alloc ConnectionPacketRing + inEventLoop direct fast-path (goldleaf-ADR-050)
+         final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+         final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
+-        if (connected && !hasExtraPackets && packet.isReady()
++        if (!deferProcessing && connected && !hasExtraPackets && packet.isReady()
+             && this.channel.eventLoop().inEventLoop()
+             && this.flushingQueue.compareAndSet(false, true)) {
+             boolean sentDirect = false;
+@@ -517,7 +521,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             return;
+         }
+ 
+-        this.flushQueue();
++        if (!deferProcessing) {
++            this.flushQueue();
++        }
+         // Paper end - Optimize network
+     }
+ 
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 1ab8be6147b98b1b933fb9e6e87364bc26bb966e..bef3f6d4373277ab4271cb318d6dba1a452ac7ea 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1895,6 +1895,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     // Folia - region threading - moved to regionised data
++    // Thread-confined per-region scratch list to avoid per-tick ArrayList allocation in tickChildren (goldleaf-ADR-050)
++    private static final ThreadLocal<java.util.ArrayList<ServerPlayer>> SUSPENDED_FLUSH_SCRATCH = ThreadLocal.withInitial(java.util.ArrayList::new);
+ 
+     protected void tickChildren(final BooleanSupplier haveTime, final io.papermc.paper.threadedregions.TickRegions.TickRegionData region) { // Folia - region threading
+         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData(); // Folia - regionised ticking
+@@ -1902,12 +1904,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         ProfilerFiller profiler = Profiler.get();
+         //this.getPlayerList().getPlayers().forEach(playerx -> playerx.connection.suspendFlushing()); // Folia - region threading
+         // Folia start - region threading - implement flush consolidation
+-        final List<ServerPlayer> suspendedFlushes = new java.util.ArrayList<>(regionizedWorldData.getLocalPlayers());
+-        for (ServerPlayer player : suspendedFlushes) {
++        final java.util.ArrayList<ServerPlayer> suspendedFlushes = SUSPENDED_FLUSH_SCRATCH.get();
++        suspendedFlushes.clear();
++        suspendedFlushes.addAll(regionizedWorldData.getLocalPlayers());
++        for (int i = 0, len = suspendedFlushes.size(); i < len; ++i) {
++            final ServerPlayer player = suspendedFlushes.get(i);
+             if (!player.isShardReplica && player.connection != null) {
+                 player.connection.suspendFlushing();
+             }
+         }
++        try {
+         // Folia end - region threading - implement flush consolidation
+         //this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit // Folia - region threading
+         // Paper start - optimise Folia entity scheduler
+@@ -2004,13 +2010,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         profiler.popPush("send chunks");
+ 
+         // Folia start - region threading - implement flush consolidation
+-        for (ServerPlayer player : suspendedFlushes) {
+-            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+-                continue;
+-            }
+-            if (!player.isShardReplica && player.connection != null) {
+-                player.connection.resumeFlushing();
++        } finally {
++            for (int i = 0, len = suspendedFlushes.size(); i < len; ++i) {
++                final ServerPlayer player = suspendedFlushes.get(i);
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                    continue;
++                }
++                if (!player.isShardReplica && player.connection != null) {
++                    player.connection.resumeFlushing();
++                }
+             }
++            suspendedFlushes.clear();
+         }
+         // Folia end - region threading - implement flush consolidation
+         if (false) for (ServerPlayer player : this.playerList.getPlayers()) { // Folia - region threading
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 1a0e6d32451de293bf8538d941f1cfd8e19a17df..9d910e4765fd0064a472f0d3c34fe0619f41ad96 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -46,7 +46,8 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     private boolean closed = false;
+     private volatile int latency; // Paper - improve keepalives - make volatile
+     private final io.papermc.paper.util.KeepAlive keepAlive; // Paper - improve keepalives
+-    private volatile boolean suspendFlushingOnServerThread = false;
++    private volatile @Nullable Thread suspendingThread; // Folia - region-safe flush suspension (goldleaf-ADR-050)
++    private final java.util.concurrent.atomic.AtomicBoolean deferredFlushPending = new java.util.concurrent.atomic.AtomicBoolean(); // Folia - race-free deferred flush marker
+     // CraftBukkit start
+     public final org.bukkit.craftbukkit.CraftServer cserver;
+     // CraftBukkit end
+@@ -344,12 +345,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     }
+ 
+     public void suspendFlushing() {
+-        this.suspendFlushingOnServerThread = true;
++        this.suspendingThread = Thread.currentThread();
+     }
+ 
+     public void resumeFlushing() {
+-        this.suspendFlushingOnServerThread = false;
+-        this.connection.flushChannel();
++        this.suspendingThread = null;
++        if (this.deferredFlushPending.getAndSet(false)) {
++            this.connection.flushChannel();
++        }
+     }
+ 
+     public void send(final Packet<?> packet) {
+@@ -368,10 +371,20 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             this.close();
+         }
+ 
+-        boolean flush = !this.suspendFlushingOnServerThread || !this.server.isSameThread();
++        final Thread currentThread = Thread.currentThread();
++        final boolean defer = !packet.isTerminal() && this.suspendingThread == currentThread;
+ 
+         try {
+-            this.connection.send(packet, listener, flush);
++            this.connection.send(packet, listener, !defer, defer);
++            if (defer) {
++                if (!this.deferredFlushPending.get()) {
++                    this.deferredFlushPending.set(true);
++                }
++                // Re-check suspendingThread after publish so a concurrent resumeFlushing() cannot miss this packet
++                if (this.suspendingThread != currentThread && this.deferredFlushPending.getAndSet(false)) {
++                    this.connection.flushChannel();
++                }
++            }
+         } catch (Throwable t) {
+             CrashReport report = CrashReport.forThrowable(t, "Sending packet");
+             CrashReportCategory category = report.addCategory("Packet being sent");

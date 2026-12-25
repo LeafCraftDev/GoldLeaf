@@ -1,0 +1,15 @@
+name: GoldLeafReplay
+version: '1.0.0'
+main: dev.leafcraft.goldleaf.replay.GoldLeafReplayPlugin
+api-version: '26.3'
+folia-supported: true
+description: Standalone moderator replay plugin for GoldLeaf LCTK kinematic clips and WorldHistoryService block-delta replays (zero NMS, zero PacketEvents).
+authors:
+  - LeafCraftDev
+permissions:
+  goldleaf.replay.use:
+    description: Allows starting, controlling, and stopping moderator replays (/glreplay).
+    default: op
+  goldleaf.replay.pov:
+    description: Allows locking POV camera onto virtual replay actors.
+    default: op

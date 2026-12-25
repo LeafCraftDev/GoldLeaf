@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:48 -0600
+Subject: [PATCH] GoldLeaf: zero-alloc flat bedrock positional random
+
+
+diff --git a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+index bd4bad0bac1e7bb0040568174eabb71aa185bb19..d8e26bfac9311a95b3a761e07e3a81f69eb472e5 100644
+--- a/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
++++ b/src/main/java/io/papermc/paper/world/worldgen/OptionallyFlatBedrockCondition.java
+@@ -67,8 +67,9 @@ public record OptionallyFlatBedrockCondition(Identifier randomName, VerticalAnch
+                 }
+ 
+                 final double probability = Mth.map(blockY, trueAtAndBelowY, falseAtAndAboveY, 1.0, 0.0);
+-                final RandomSource random = randomFactory.at(this.context.blockX(), blockY, this.context.blockZ());
+-                return random.nextFloat() < probability;
++                // GoldLeaf start - zero-alloc single positional float query
++                return randomFactory.goldleaf$nextFloatAt(this.context.blockX(), blockY, this.context.blockZ()) < probability;
++                // GoldLeaf end - zero-alloc single positional float query
+             }
+         };
+     }

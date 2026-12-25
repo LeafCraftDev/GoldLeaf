@@ -2,12 +2,21 @@ name: Release 26.3
 
 on:
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark the versioned GitHub Release as a pre-release"
+        required: false
+        type: boolean
+        default: true
   push:
     branches:
       - ver/26.3.x
 
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  attestations: write
+  packages: write
 
 concurrency:
   cancel-in-progress: false
@@ -15,42 +24,422 @@ concurrency:
 
 jobs:
   release:
-    # guard for manual dispatch
+    # Guard for manual dispatch so non-release branches cannot publish 26.3 releases
     if: ${{ github.ref == 'refs/heads/ver/26.3.x' }}
-    runs-on: namespace-profile-linux-default
-    timeout-minutes: 30
-    #env:
-    #  BUILD_NUMBER: ${{ github.run_number }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: "environment"
-        run: |
-          echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
-          echo "BUILD_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-
-      - name: "git / checkout"
-        uses: namespacelabs/nscloud-checkout-action@66f2dc6f6c42a8ac6c4e53473c4840006822831e # v9.0.1
+      - name: Checkout Git Repository
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: papermc/ci/setup-gradle@main
-
-      - uses: papermc/ci/build-folia@main
-
-      - if: ${{ !cancelled() }}
-        uses: papermc/ci/upload-event-data@main
+      - name: Setup JDK 25
+        uses: actions/setup-java@v5
         with:
-          path: ${{ github.event_path }}
+          java-version: 25
+          distribution: 'zulu'
 
-      - if: ${{ !cancelled() }}
-        uses: papermc/ci/upload-test-results@main
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
 
-      - uses: papermc/ci/publish-fill@main
+      - name: Resolve Build Metadata
+        run: |
+          set -euo pipefail
+          MC_VERSION="$(awk -F= '$1=="mcVersion"{print $2}' gradle.properties | tail -n 1 | tr -d '[:space:]')"
+          if [[ -z "$MC_VERSION" ]]; then
+            echo "ERROR: Failed to resolve mcVersion from gradle.properties" >&2
+            exit 1
+          fi
+          BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          BUILD_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          RELEASE_TAG="v${MC_VERSION}-b${BUILD_NUMBER}"
+          LATEST_TAG="latest-${MC_VERSION}"
+          ARTIFACT_NAME="goldleaf-${MC_VERSION}-${BUILD_NUMBER}.jar"
+          LATEST_ARTIFACT_NAME="goldleaf-${MC_VERSION}.jar"
+          BLUEMAP_ADDON_NAME="bluemap-lca-addon-${MC_VERSION}-${BUILD_NUMBER}.jar"
+          LATEST_BLUEMAP_ADDON_NAME="bluemap-lca-addon-${MC_VERSION}.jar"
+          GOLDLEAF_NET_NAME="goldleaf-net-${MC_VERSION}-${BUILD_NUMBER}.jar"
+          LATEST_GOLDLEAF_NET_NAME="goldleaf-net-${MC_VERSION}.jar"
+          {
+            echo "MC_VERSION=$MC_VERSION"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
+            echo "BUILD_STARTED_AT=$BUILD_STARTED_AT"
+            echo "RELEASE_TAG=$RELEASE_TAG"
+            echo "LATEST_TAG=$LATEST_TAG"
+            echo "ARTIFACT_NAME=$ARTIFACT_NAME"
+            echo "LATEST_ARTIFACT_NAME=$LATEST_ARTIFACT_NAME"
+            echo "BLUEMAP_ADDON_NAME=$BLUEMAP_ADDON_NAME"
+            echo "LATEST_BLUEMAP_ADDON_NAME=$LATEST_BLUEMAP_ADDON_NAME"
+            echo "GOLDLEAF_NET_NAME=$GOLDLEAF_NET_NAME"
+            echo "LATEST_GOLDLEAF_NET_NAME=$LATEST_GOLDLEAF_NET_NAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Apply Patches
+        run: |
+          set -euo pipefail
+          git config --global user.email "no-reply@github.com"
+          git config --global user.name "GitHub Actions"
+          ./gradlew applyAllPatches --console=plain --stacktrace
+
+      - name: Install Native Cross-Compilation Toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang \
+            clang-tidy \
+            libvulkan-dev \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            gcc-mingw-w64-x86-64
+
+      - name: Test and Build Paperclip JAR and Companion Addons
+        run: |
+          set -euo pipefail
+          ./gradlew test :folia-server:createPaperclipJar :bluemap-lca-addon:jar --console=plain --stacktrace
+          ./gradlew -p goldleaf-net build --console=plain --stacktrace
+
+      - name: Native C11 Sanitizers (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          ./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:testGoldLeafWorldgenVanillaSanitizers --console=plain --stacktrace
+
+      - name: Native C11 Smoke Fuzzing (libFuzzer + ASan + UBSan)
+        run: |
+          set -euo pipefail
+          ./gradlew fuzzGoldLeafNativeSmoke --console=plain --stacktrace
+
+      - name: Test Python Tooling (Launcher, Invariants & Patch Audit)
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Native C11 Static Analysis (clang-tidy)
+        run: |
+          set -euo pipefail
+          ./gradlew generateGoldLeafNativeCompileCommands --console=plain --stacktrace
+          mkdir -p build/reports/goldleaf-patch-audit
+          if ! command -v clang-tidy >/dev/null 2>&1 || [[ ! -f /usr/include/vulkan/vulkan.h ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang-tidy libvulkan-dev
+          fi
+          clang-tidy -p folia-server/build/native \
+            -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-casting-through-void,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
+            --warnings-as-errors='*' \
+            folia-server/native/goldleaf_opencl.c \
+            folia-server/native/goldleaf_vulkan.c \
+            folia-server/native/goldleaf_native_core.c \
+            folia-server/native/goldleaf_compute_ring.c \
+            folia-server/native/goldleaf_native_avx2.c \
+            folia-server/native/goldleaf_native_avx512.c \
+            folia-server/native/goldleaf_worldgen_vanilla.c \
+            > build/reports/goldleaf-patch-audit/clang-tidy.log 2>&1 || {
+              cat build/reports/goldleaf-patch-audit/clang-tidy.log
+              exit 1
+            }
+
+      - name: Patch-Hunk Static Audit & Invariant Regression-Lock Gate
+        run: |
+          set -euo pipefail
+          ./gradlew patchStaticAudit writeInvariantTestReceipt --console=plain --stacktrace
+          ./gradlew verifyInvariantGate -PverifyTestResults=true -PrequireReceipt=true --console=plain --stacktrace
+
+      - name: ADR-007 Preflight & Runtime Hazard Verification Gate
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          results_dir = pathlib.Path("folia-server/build/test-results/test")
+          required = [
+              "dev.leafcraft.goldleaf.diagnostics.PluginPreflightAndHazardTest",
+              "dev.leafcraft.goldleaf.diagnostics.Stage5WiringTest",
+          ]
+          for cls in required:
+              xml_files = sorted(
+                  p for p in results_dir.glob(f"TEST-{cls}*.xml")
+                  if p.name == f"TEST-{cls}.xml" or p.name.startswith(f"TEST-{cls}-")
+              )
+              if not xml_files:
+                  sys.exit(f"ERROR: Missing JUnit XML report for {cls} in {results_dir}")
+              tests = failures = errors = 0
+              for xml_file in xml_files:
+                  root = ET.parse(xml_file).getroot()
+                  tests += int(root.attrib.get("tests", "0"))
+                  failures += int(root.attrib.get("failures", "0"))
+                  errors += int(root.attrib.get("errors", "0"))
+              if tests <= 0 or failures > 0 or errors > 0:
+                  sys.exit(f"ERROR: Gate failed for {cls}: tests={tests}, failures={failures}, errors={errors}")
+              print(f"PASS: {cls} ({tests} tests across {len(xml_files)} report(s), 0 failures, 0 errors)")
+          PY
+          if [[ -n "${LEAFFUZZ_GATE_SCRIPT:-}" && -x "${LEAFFUZZ_GATE_SCRIPT}" ]]; then
+            echo "Running LeafFuzz release-candidate gate (${LEAFFUZZ_GATE_SCRIPT})"
+            "${LEAFFUZZ_GATE_SCRIPT}" folia-server/build/libs/*paperclip*.jar
+          else
+            echo "LeafFuzz external acceptance harness not configured in runner environment; unit/SPI/sanitizer/invariant gates passed."
+          fi
+
+      - name: Package Release Artifacts and Checksums
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          JARS=(folia-server/build/libs/*paperclip*.jar)
+          if [[ "${#JARS[@]}" -ne 1 ]]; then
+            echo "ERROR: Expected exactly 1 paperclip JAR in folia-server/build/libs/, found ${#JARS[@]}" >&2
+            ls -la folia-server/build/libs/ >&2 || true
+            exit 1
+          fi
+
+          rm -rf dist
+          mkdir -p dist
+          cp "${JARS[0]}" "dist/${ARTIFACT_NAME}"
+          cp "${JARS[0]}" "dist/${LATEST_ARTIFACT_NAME}"
+
+          ADDON_JARS=(bluemap-lca-addon/build/libs/bluemap-lca-addon-*.jar)
+          if [[ "${#ADDON_JARS[@]}" -ge 1 ]]; then
+            cp "${ADDON_JARS[0]}" "dist/${BLUEMAP_ADDON_NAME}"
+            cp "${ADDON_JARS[0]}" "dist/${LATEST_BLUEMAP_ADDON_NAME}"
+          fi
+
+          NET_JARS=(goldleaf-net/build/libs/goldleaf-net-*.jar)
+          if [[ "${#NET_JARS[@]}" -ge 1 ]]; then
+            cp "${NET_JARS[0]}" "dist/${GOLDLEAF_NET_NAME}"
+            cp "${NET_JARS[0]}" "dist/${LATEST_GOLDLEAF_NET_NAME}"
+          fi
+
+          cp scripts/goldleaf-launch.py dist/goldleaf-launch.py
+          cp benchmarks/verify_goldleaf.py dist/verify_goldleaf.py
+          cp packaging/egg-goldleaf.json dist/egg-goldleaf.json
+
+          (
+            cd dist
+            sha256sum "${ARTIFACT_NAME}" > "${ARTIFACT_NAME}.sha256"
+            sha256sum "${LATEST_ARTIFACT_NAME}" > "${LATEST_ARTIFACT_NAME}.sha256"
+            if [[ -f "${BLUEMAP_ADDON_NAME}" ]]; then
+              sha256sum "${BLUEMAP_ADDON_NAME}" > "${BLUEMAP_ADDON_NAME}.sha256"
+              sha256sum "${LATEST_BLUEMAP_ADDON_NAME}" > "${LATEST_BLUEMAP_ADDON_NAME}.sha256"
+            fi
+            if [[ -f "${GOLDLEAF_NET_NAME}" ]]; then
+              sha256sum "${GOLDLEAF_NET_NAME}" > "${GOLDLEAF_NET_NAME}.sha256"
+              sha256sum "${LATEST_GOLDLEAF_NET_NAME}" > "${LATEST_GOLDLEAF_NET_NAME}.sha256"
+            fi
+          )
+
+          SHA256="$(awk '{print $1}' "dist/${ARTIFACT_NAME}.sha256")"
+          export ARTIFACT_SHA256="$SHA256"
+          echo "ARTIFACT_SHA256=$SHA256" >> "$GITHUB_ENV"
+
+          python3 scripts/generate_sbom_and_provenance.py \
+            --jar "dist/${ARTIFACT_NAME}" \
+            --sbom-out "dist/${ARTIFACT_NAME}.sbom.json" \
+            --provenance-out "dist/native-provenance.json" \
+            --native-src-dir "folia-server/native" \
+            --mc-version "${MC_VERSION}" \
+            --build-number "${BUILD_NUMBER}" \
+            --commit "${GITHUB_SHA}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --timestamp "${BUILD_STARTED_AT}"
+          cp "dist/${ARTIFACT_NAME}.sbom.json" "dist/${LATEST_ARTIFACT_NAME}.sbom.json"
+
+          python3 - <<'PY' > dist/build-metadata.json
+          import json
+          import os
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          mc = os.environ["MC_VERSION"]
+          build = int(os.environ["BUILD_NUMBER"])
+          tag = os.environ["RELEASE_TAG"]
+          latest_tag = os.environ["LATEST_TAG"]
+          artifact = os.environ["ARTIFACT_NAME"]
+          latest_artifact = os.environ["LATEST_ARTIFACT_NAME"]
+
+          metadata = {
+              "project": "goldleaf",
+              "mc_version": mc,
+              "build": build,
+              "tag": tag,
+              "commit": os.environ["GITHUB_SHA"],
+              "built_at": os.environ["BUILD_STARTED_AT"],
+              "file": artifact,
+              "sha256": os.environ["ARTIFACT_SHA256"],
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{artifact}",
+              "latest_url": f"https://github.com/{repo}/releases/download/{latest_tag}/{latest_artifact}",
+              "sbom_url": f"https://github.com/{repo}/releases/download/{tag}/{artifact}.sbom.json",
+              "native_provenance_url": f"https://github.com/{repo}/releases/download/{tag}/native-provenance.json",
+          }
+          print(json.dumps(metadata, indent=2))
+          PY
+
+      - name: Attest SLSA Build Provenance
+        uses: actions/attest-build-provenance@v4
         with:
-          fill_api_url: ${{ secrets.FILL_API_URL }}
-          fill_api_key: ${{ secrets.FILL_API_KEY }}
+          subject-path: |
+            dist/${{ env.ARTIFACT_NAME }}
+            dist/${{ env.LATEST_ARTIFACT_NAME }}
+            dist/${{ env.GOLDLEAF_NET_NAME }}
+            dist/${{ env.LATEST_GOLDLEAF_NET_NAME }}
 
-      - uses: papermc/ci/publish-maven@main
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@v4
         with:
-          maven_username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          maven_password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          maven_tasks: -PpublishDevBundle :folia-api:publish publishDevBundlePublicationToPaperReleasesRepository
+          subject-path: |
+            dist/${{ env.ARTIFACT_NAME }}
+            dist/${{ env.LATEST_ARTIFACT_NAME }}
+          sbom-path: dist/${{ env.ARTIFACT_NAME }}.sbom.json
+
+      - name: Upload Workflow Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: goldleaf-${{ env.MC_VERSION }}-b${{ env.BUILD_NUMBER }}
+          path: dist/
+          retention-days: 14
+
+      - name: Publish Versioned GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          NOTES_FILE="dist/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ### GoldLeaf ${MC_VERSION} (Build ${BUILD_NUMBER})
+
+          - **Minecraft Version:** \`${MC_VERSION}\` (Java 25 required)
+          - **Commit:** \`${GITHUB_SHA}\`
+          - **SHA-256 (\`${ARTIFACT_NAME}\`):** \`${ARTIFACT_SHA256}\`
+
+          #### Quick Start
+          \`\`\`bash
+          java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar ${ARTIFACT_NAME} --nogui
+          \`\`\`
+
+          #### Offline Plugin Compatibility Audit
+          \`\`\`bash
+          java -jar ${ARTIFACT_NAME} --audit-plugins ./plugins
+          \`\`\`
+
+          #### Third-Party Verification
+          \`\`\`bash
+          # Verify SLSA Build Provenance & CycloneDX SBOM via Sigstore / GitHub CLI
+          gh attestation verify ${ARTIFACT_NAME} -R ${GITHUB_REPOSITORY}
+          gh attestation verify ${ARTIFACT_NAME} -R ${GITHUB_REPOSITORY} --predicate-type https://cyclonedx.org/bom
+          sha256sum -c ${ARTIFACT_NAME}.sha256
+          \`\`\`
+          EOF
+
+          RELEASE_FILES=(
+            "dist/${ARTIFACT_NAME}"
+            "dist/${ARTIFACT_NAME}.sha256"
+            "dist/${ARTIFACT_NAME}.sbom.json"
+            "dist/native-provenance.json"
+            "dist/build-metadata.json"
+            "dist/goldleaf-launch.py"
+            "dist/verify_goldleaf.py"
+            "dist/egg-goldleaf.json"
+          )
+          if [[ -f "dist/${BLUEMAP_ADDON_NAME}" ]]; then
+            RELEASE_FILES+=("dist/${BLUEMAP_ADDON_NAME}" "dist/${BLUEMAP_ADDON_NAME}.sha256")
+          fi
+          if [[ -f "dist/${GOLDLEAF_NET_NAME}" ]]; then
+            RELEASE_FILES+=("dist/${GOLDLEAF_NET_NAME}" "dist/${GOLDLEAF_NET_NAME}.sha256")
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            "${RELEASE_FILES[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "GoldLeaf ${MC_VERSION} (Build ${BUILD_NUMBER})" \
+            --notes-file "$NOTES_FILE" \
+            --generate-notes \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+      - name: Update Rolling Latest GitHub Release
+        if: ${{ github.event_name != 'push' && !inputs.prerelease }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LATEST_NOTES="dist/latest-notes.md"
+          cat > "$LATEST_NOTES" <<EOF
+          Rolling latest build for **GoldLeaf ${MC_VERSION}** - currently tracks [${RELEASE_TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}).
+
+          - **Build:** \`${BUILD_NUMBER}\`
+          - **Commit:** \`${GITHUB_SHA}\`
+          - **SHA-256 (\`${LATEST_ARTIFACT_NAME}\`):** \`${ARTIFACT_SHA256}\`
+
+          #### Direct Download
+          \`\`\`bash
+          curl -fsSL -o ${LATEST_ARTIFACT_NAME} "https://github.com/${GITHUB_REPOSITORY}/releases/download/${LATEST_TAG}/${LATEST_ARTIFACT_NAME}"
+          java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar ${LATEST_ARTIFACT_NAME} --nogui
+          \`\`\`
+          EOF
+
+          git tag -f "$LATEST_TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/${LATEST_TAG}"
+
+          LATEST_FILES=(
+            "dist/${LATEST_ARTIFACT_NAME}"
+            "dist/${LATEST_ARTIFACT_NAME}.sha256"
+            "dist/${LATEST_ARTIFACT_NAME}.sbom.json"
+            "dist/native-provenance.json"
+            "dist/build-metadata.json"
+            "dist/goldleaf-launch.py"
+            "dist/verify_goldleaf.py"
+            "dist/egg-goldleaf.json"
+          )
+          if [[ -f "dist/${LATEST_BLUEMAP_ADDON_NAME}" ]]; then
+            LATEST_FILES+=("dist/${LATEST_BLUEMAP_ADDON_NAME}" "dist/${LATEST_BLUEMAP_ADDON_NAME}.sha256")
+          fi
+          if [[ -f "dist/${LATEST_GOLDLEAF_NET_NAME}" ]]; then
+            LATEST_FILES+=("dist/${LATEST_GOLDLEAF_NET_NAME}" "dist/${LATEST_GOLDLEAF_NET_NAME}.sha256")
+          fi
+
+          if gh release view "$LATEST_TAG" >/dev/null 2>&1; then
+            gh release edit "$LATEST_TAG" \
+              --title "GoldLeaf ${MC_VERSION} (Latest - Build ${BUILD_NUMBER})" \
+              --notes-file "$LATEST_NOTES" \
+              --latest
+            gh release upload "$LATEST_TAG" \
+              "${LATEST_FILES[@]}" \
+              --clobber
+          else
+            gh release create "$LATEST_TAG" \
+              "${LATEST_FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "GoldLeaf ${MC_VERSION} (Latest - Build ${BUILD_NUMBER})" \
+              --notes-file "$LATEST_NOTES" \
+              --latest
+          fi
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Standard Server OCI Image
+        env:
+          IS_PRERELEASE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          BUILD_TAG="${IMAGE_REPO}:${MC_VERSION}-${BUILD_NUMBER}"
+          LATEST_OCI_TAG="${IMAGE_REPO}:${MC_VERSION}"
+          docker build \
+            -f packaging/Containerfile.server \
+            --build-arg "GOLDLEAF_JAR_SRC=dist/${LATEST_ARTIFACT_NAME}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${MC_VERSION}-${BUILD_NUMBER}" \
+            -t "${BUILD_TAG}" \
+            .
+          docker push "${BUILD_TAG}"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            docker tag "${BUILD_TAG}" "${LATEST_OCI_TAG}"
+            docker push "${LATEST_OCI_TAG}"
+          fi

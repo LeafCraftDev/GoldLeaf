@@ -1,0 +1,4 @@
+{
+  "id": "goldleaf-lca",
+  "entrypoint": "dev.leafcraft.goldleaf.bluemap.LeafAnvilBlueMapAddon"
+}

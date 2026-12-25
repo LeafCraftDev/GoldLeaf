@@ -1,0 +1,3388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:48 -0600
+Subject: [PATCH] GoldLeaf: worldgen, Starlight, and off-heap feature arena
+ optimizations
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
+index 0d1a5d02576248c9b22c36bf792c18adec42a93d..1e0f615f37b49b392374eb05b080890285eae119 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
+@@ -83,6 +83,7 @@ public final class ChunkUpgradeGenericStatusTask extends ChunkProgressionTask im
+         // schedule() calls this synchronously if it will run through that path
+ 
+         final WorldGenContext ctx = chunkMap.worldGenContext;
++        io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi.enterOnline(); // GoldLeaf - ADR-045 scoped QSBR frame for worldgen workers
+         try {
+             generation = !chunk.getPersistedStatus().isOrAfter(this.toStatus);
+             if (generation) {
+@@ -128,6 +129,8 @@ public final class ChunkUpgradeGenericStatusTask extends ChunkProgressionTask im
+             );
+ 
+             return;
++        } finally {
++            io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi.exitToQuiescentAndReclaim(); // GoldLeaf - ADR-045
+         }
+ 
+         // Paper start - non-blocking async completion for parallel-capable statuses (e.g., GPU BIOMES/TERRAIN waves)
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
+index ce1f8dc9feaf48ea7cb560c4422263a595151f96..985d3296c0117c691af421606e82020626566fc1 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
+@@ -215,10 +215,30 @@ public final class BlockStarLightEngine extends StarLightEngine {
+                 // no light sources in palette
+                 continue;
+             }
+-            final PalettedContainer<BlockState> states = section.getStates();
+             final int offY = sectionY << 4;
+-
+             final BlockPos.MutableBlockPos mutablePos = this.lightEmissionPos;
++            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> cold = section.paper$getColdBackingDirect();
++            if (cold != null) {
++                cold.forEachMatchingCoordinate(platformHooks.maybeHasLightEmission(), (final int index) -> {
++                    final BlockState state = cold.getByIndex(index);
++                    mutablePos.set(offX | (index & 15), offY | (index >>> 8), offZ | ((index >>> 4) & 15));
++                    if (platformHooks.getLightEmission(state, world, mutablePos) != 0) {
++                        sources.add(mutablePos.immutable());
++                    }
++                });
++                continue;
++            }
++            final BlockState uniform = section.paper$getUniformStateFast();
++            if (uniform != null) {
++                for (int index = 0; index < (16 * 16 * 16); ++index) {
++                    mutablePos.set(offX | (index & 15), offY | (index >>> 8), offZ | ((index >>> 4) & 15));
++                    if (platformHooks.getLightEmission(uniform, world, mutablePos) != 0) {
++                        sources.add(mutablePos.immutable());
++                    }
++                }
++                continue;
++            }
++            final PalettedContainer<BlockState> states = section.getStates();
+             for (int index = 0; index < (16 * 16 * 16); ++index) {
+                 final BlockState state = states.get(index);
+                 mutablePos.set(offX | (index & 15), offY | (index >>> 8), offZ | ((index >>> 4) & 15));
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 1f686a233d88284f271e4615540ad64bb5c66569..ad3dcf6bece0f4ed930a893208a28b67588c40ad 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -327,7 +327,7 @@ public abstract class StarLightEngine {
+             if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING) {
+                 return AIR_BLOCK_STATE;
+             }
+-            return section.getStates().get(localIndex);
++            return section.paper$getBlockStateByIndex(localIndex);
+         }
+ 
+         return AIR_BLOCK_STATE;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+index 88e9f6e343211bd1dee86bdab9593b9fb75adc9b..aa03a62a0dc4a6913ef20e123177a12226e93baa 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+@@ -763,6 +763,7 @@ public final class StarLightInterface {
+         final SkyStarLightEngine skyEngine = this.getSkyLightEngine();
+         final BlockStarLightEngine blockEngine = this.getBlockLightEngine();
+ 
++        io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi.enterOnline(); // GoldLeaf - ADR-045 scoped QSBR frame for StarLight workers
+         try {
+             if (skyEngine != null) {
+                 skyEngine.light(this.lightAccess, chunk, emptySections, precomputed);
+@@ -771,6 +772,7 @@ public final class StarLightInterface {
+                 blockEngine.light(this.lightAccess, chunk, emptySections, precomputed);
+             }
+         } finally {
++            io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi.exitToQuiescentAndReclaim(); // GoldLeaf - ADR-045
+             this.releaseSkyLightEngine(skyEngine);
+             this.releaseBlockLightEngine(blockEngine);
+         }
+diff --git a/net/minecraft/server/level/WorldGenRegion.java b/net/minecraft/server/level/WorldGenRegion.java
+index 69a84b3d7615dfdb7ab0ba772b6d34f8563bf236..cefc372446a2589fb041780258b1255ff0f84b08 100644
+--- a/net/minecraft/server/level/WorldGenRegion.java
++++ b/net/minecraft/server/level/WorldGenRegion.java
+@@ -80,7 +80,9 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final ChunkStep generatingStep;
+     private @Nullable Supplier<String> currentlyGenerating;
+     private final AtomicLong subTickCount = new AtomicLong();
+-    private final EnvironmentAttributeSystem environmentAttributes;
++    // GoldLeaf start - lazy EnvironmentAttributeSystem construction on WorldGenRegion
++    private volatile @Nullable EnvironmentAttributeSystem environmentAttributes;
++    // GoldLeaf end - lazy EnvironmentAttributeSystem construction on WorldGenRegion
+     private final BiomeResolver uncachedBiomeResolver;
+     private final int centerChunkX;
+     private final int centerChunkZ;
+@@ -159,7 +161,7 @@ public class WorldGenRegion implements WorldGenLevel {
+             this.fastChunks3x3 = null;
+         }
+         // GoldLeaf end - Wave 4 populate flat 3x3 ChunkAccess[9] cache
+-        this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++        // GoldLeaf - environmentAttributes lazily initialized in environmentAttributes()
+         this.structureManager = level.structureManager().forWorldGenRegion(this); // Folia - region threading
+     }
+ 
+@@ -702,6 +704,11 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public EnvironmentAttributeReader environmentAttributes() {
+-        return this.environmentAttributes;
++        EnvironmentAttributeSystem attrs = this.environmentAttributes;
++        if (attrs == null) {
++            attrs = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++            this.environmentAttributes = attrs;
++        }
++        return attrs;
+     }
+ }
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 477c6c9e74b83989dff01ab1e3bbdf4e0bbcdfcf..66771aee4d22be4f9080ffc1a8836f737ce96c7d 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -1227,6 +1227,12 @@ public abstract class BlockBehaviour implements FeatureElement {
+             return this.cache != null ? this.cache.isFaceSturdy(direction, supportType) : supportType.isSupporting(this.asState(), level, pos, direction);
+         }
+ 
++        // GoldLeaf start - expose whether face-sturdy/shape cache is position-independent
++        public boolean goldleaf$hasShapeCache() {
++            return this.cache != null;
++        }
++        // GoldLeaf end - expose whether face-sturdy/shape cache is position-independent
++
+         public boolean isCollisionShapeFullBlock(final BlockGetter level, final BlockPos pos) {
+             return this.cache != null ? this.cache.isCollisionShapeFullBlock : this.getBlock().isCollisionShapeFullBlock(this.asState(), level, pos);
+         }
+diff --git a/net/minecraft/world/level/chunk/BulkSectionAccess.java b/net/minecraft/world/level/chunk/BulkSectionAccess.java
+index db2634dfd352ffe701f0b4a8bd9d3b739a56de4f..1bdbeab001e098882eb5fb13124bf61dfa4084c4 100644
+--- a/net/minecraft/world/level/chunk/BulkSectionAccess.java
++++ b/net/minecraft/world/level/chunk/BulkSectionAccess.java
+@@ -11,9 +11,13 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class BulkSectionAccess implements AutoCloseable {
+     private final LevelAccessor level;
+-    private final Long2ObjectMap<LevelChunkSection> acquiredSections = new Long2ObjectOpenHashMap<>();
++    // GoldLeaf start - 2-slot inline cache + lazy Long2ObjectOpenHashMap (zero map alloc for 0..2 section ore veins, S-002 exact release)
++    private @Nullable Long2ObjectMap<LevelChunkSection> acquiredSections;
+     private @Nullable LevelChunkSection lastSection;
+     private long lastSectionKey;
++    private @Nullable LevelChunkSection secondSection;
++    private long secondSectionKey;
++    // GoldLeaf end - 2-slot inline cache + lazy Long2ObjectOpenHashMap
+ 
+     public BulkSectionAccess(final LevelAccessor level) {
+         this.level = level;
+@@ -23,21 +27,57 @@ public class BulkSectionAccess implements AutoCloseable {
+         int sectionIndex = this.level.getSectionIndex(pos.getY());
+         if (sectionIndex >= 0 && sectionIndex < this.level.getSectionsCount()) {
+             long sectionKey = SectionPos.asLong(pos);
+-            if (this.lastSection == null || this.lastSectionKey != sectionKey) {
+-                // GoldLeaf start - Wave 3 eliminate computeIfAbsent capturing lambda
+-                LevelChunkSection cached = this.acquiredSections.get(sectionKey);
++            if (this.lastSection != null && this.lastSectionKey == sectionKey) {
++                return this.lastSection;
++            }
++            if (this.secondSection != null && this.secondSectionKey == sectionKey) {
++                final LevelChunkSection hit = this.secondSection;
++                this.secondSection = this.lastSection;
++                this.secondSectionKey = this.lastSectionKey;
++                this.lastSection = hit;
++                this.lastSectionKey = sectionKey;
++                return hit;
++            }
++            // GoldLeaf start - lazy Long2ObjectOpenHashMap promotion on 3rd distinct section
++            Long2ObjectMap<LevelChunkSection> map = this.acquiredSections;
++            if (map != null) {
++                LevelChunkSection cached = map.get(sectionKey);
+                 if (cached == null) {
+                     ChunkAccess chunk = this.level.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
+                     cached = chunk.getSection(sectionIndex);
+                     cached.acquire();
+-                    this.acquiredSections.put(sectionKey, cached);
++                    map.put(sectionKey, cached);
+                 }
++                this.secondSection = this.lastSection;
++                this.secondSectionKey = this.lastSectionKey;
+                 this.lastSection = cached;
+-                // GoldLeaf end - Wave 3 eliminate computeIfAbsent capturing lambda
+                 this.lastSectionKey = sectionKey;
++                return cached;
+             }
+-
+-            return this.lastSection;
++            ChunkAccess chunk = this.level.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
++            LevelChunkSection acquired = chunk.getSection(sectionIndex);
++            acquired.acquire();
++            if (this.lastSection == null) {
++                this.lastSection = acquired;
++                this.lastSectionKey = sectionKey;
++            } else if (this.secondSection == null) {
++                this.secondSection = this.lastSection;
++                this.secondSectionKey = this.lastSectionKey;
++                this.lastSection = acquired;
++                this.lastSectionKey = sectionKey;
++            } else {
++                map = new Long2ObjectOpenHashMap<>(8);
++                map.put(this.lastSectionKey, this.lastSection);
++                map.put(this.secondSectionKey, this.secondSection);
++                map.put(sectionKey, acquired);
++                this.acquiredSections = map;
++                this.secondSection = this.lastSection;
++                this.secondSectionKey = this.lastSectionKey;
++                this.lastSection = acquired;
++                this.lastSectionKey = sectionKey;
++            }
++            return acquired;
++            // GoldLeaf end - lazy Long2ObjectOpenHashMap promotion on 3rd distinct section
+         } else {
+             return null;
+         }
+@@ -57,8 +97,23 @@ public class BulkSectionAccess implements AutoCloseable {
+ 
+     @Override
+     public void close() {
+-        for (LevelChunkSection section : this.acquiredSections.values()) {
+-            section.release();
++        // GoldLeaf start - unambiguous S-002 release across map vs inline slots
++        final Long2ObjectMap<LevelChunkSection> map = this.acquiredSections;
++        if (map != null) {
++            for (LevelChunkSection section : map.values()) {
++                section.release();
++            }
++            map.clear();
++        } else {
++            if (this.lastSection != null) {
++                this.lastSection.release();
++            }
++            if (this.secondSection != null) {
++                this.secondSection.release();
++            }
+         }
++        this.lastSection = null;
++        this.secondSection = null;
++        // GoldLeaf end - unambiguous S-002 release across map vs inline slots
+     }
+ }
+diff --git a/net/minecraft/world/level/chunk/CarvingMask.java b/net/minecraft/world/level/chunk/CarvingMask.java
+index 4a1e453191a8fbe59599baefd8a1d551de777a95..10b27dfab65b369bd7981530f044188b6106178d 100644
+--- a/net/minecraft/world/level/chunk/CarvingMask.java
++++ b/net/minecraft/world/level/chunk/CarvingMask.java
+@@ -3,8 +3,8 @@ package net.minecraft.world.level.chunk;
+ import java.util.BitSet;
+ 
+ public class CarvingMask implements CarverOutput {
+-    private final int minY;
+-    private final int maxY;
++    private int minY;
++    private int maxY;
+     private final int height;
+     private final BitSet mask;
+ 
+@@ -15,6 +15,22 @@ public class CarvingMask implements CarverOutput {
+         this.mask = new BitSet(256 * this.height);
+     }
+ 
++    // GoldLeaf start - reusable ThreadLocal CarvingMask reset
++    public boolean goldleaf$reset(final int minY, final int maxY) {
++        if (maxY - minY + 1 != this.height) {
++            return false;
++        }
++        this.minY = minY;
++        this.maxY = maxY;
++        this.mask.clear();
++        return true;
++    }
++
++    public void goldleaf$clear() {
++        this.mask.clear();
++    }
++    // GoldLeaf end - reusable ThreadLocal CarvingMask reset
++
+     private int getIndex(final int x, final int y, final int z) {
+         return y - this.minY + (z + (x << 4)) * this.height;
+     }
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 93a6cea4bcd90c9feff9b26a9b30aec7e79a9431..6985b5aa9828eb7f100186940a9c36fd3dd48a4c 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -448,9 +448,35 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     private void replaceMissingSections(final PalettedContainerFactory containerFactory, final LevelChunkSection[] sections) { // Paper - Anti-Xray - make it a non-static method
++        final boolean strictOffHeap = ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveLcaEnabled();
++        final boolean unpublishedProto = this instanceof ProtoChunk;
++        final net.minecraft.world.level.Level lvl = this.levelHeightAccessor instanceof net.minecraft.world.level.Level l ? l : null;
+         for (int i = 0; i < sections.length; i++) {
+             if (sections[i] == null) {
+-                sections[i] = new LevelChunkSection(containerFactory, this.levelHeightAccessor instanceof net.minecraft.world.level.Level ? (net.minecraft.world.level.Level) this.levelHeightAccessor : null, this.chunkPos, this.levelHeightAccessor.getSectionYFromSectionIndex(i)); // Paper - Anti-Xray - Add parameters
++                final int sectionY = this.levelHeightAccessor.getSectionYFromSectionIndex(i);
++                if (strictOffHeap) {
++                    final LevelChunkSection sec = LevelChunkSection.paper$createDirectBackedLazy(
++                        containerFactory,
++                        lvl,
++                        this.chunkPos,
++                        sectionY,
++                        containerFactory.createForBiomes(),
++                        null,
++                        net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
++                        (short) 0,
++                        (short) 0,
++                        (short) 0,
++                        (short) 0,
++                        (short) 0,
++                        LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING,
++                        null,
++                        0
++                    );
++                    sec.paper$setUnpublishedProto(unpublishedProto);
++                    sections[i] = sec;
++                } else {
++                    sections[i] = new LevelChunkSection(containerFactory, lvl, this.chunkPos, sectionY); // Paper - Anti-Xray - Add parameters
++                }
+             }
+         }
+     }
+@@ -566,7 +592,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public Map<Structure, StructureStart> getAllStarts() {
+-        return Collections.unmodifiableMap(this.structureStarts);
++        return this.structureStarts.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureStarts); // GoldLeaf - zero-alloc empty map
+     }
+ 
+     public void setAllStarts(final Map<Structure, StructureStart> starts) {
+@@ -588,7 +614,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public Map<Structure, LongSet> getAllReferences() {
+-        return Collections.unmodifiableMap(this.structureReferences);
++        return this.structureReferences.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureReferences); // GoldLeaf - zero-alloc empty map
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/chunk/ChunkGenerator.java b/net/minecraft/world/level/chunk/ChunkGenerator.java
+index e6bc06c19e5fc6ce0ef74a004deab3497485606f..6ee520422df577cb51f4197124aff3c56fb7c3ca 100644
+--- a/net/minecraft/world/level/chunk/ChunkGenerator.java
++++ b/net/minecraft/world/level/chunk/ChunkGenerator.java
+@@ -1080,9 +1080,15 @@ public abstract class ChunkGenerator {
+ 
+         for (int sourceX = targetX - 8; sourceX <= targetX + 8; sourceX++) {
+             for (int sourceZ = targetZ - 8; sourceZ <= targetZ + 8; sourceZ++) {
++                // GoldLeaf start - skip empty structureStarts without ChunkPos.pack or iterator alloc
++                final Map<Structure, StructureStart> starts = level.getChunk(sourceX, sourceZ).getAllStarts();
++                if (starts.isEmpty()) {
++                    continue;
++                }
+                 long sourceChunkKey = ChunkPos.pack(sourceX, sourceZ);
+ 
+-                for (StructureStart start : level.getChunk(sourceX, sourceZ).getAllStarts().values()) {
++                for (StructureStart start : starts.values()) {
++                // GoldLeaf end - skip empty structureStarts without ChunkPos.pack or iterator alloc
+                     try {
+                         if (start.isValid() && start.getBoundingBox().intersects(targetBlockX, targetBlockZ, targetBlockX + 15, targetBlockZ + 15)) {
+                             structureManager.addReferenceForStructure(start.getStructure(), sourceChunkKey, centerChunk);
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 292331f220062563fb06b74b80bdf76788bdde0d..51563afad7a7581bbdd71eceb94880f8d7fa1184 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -684,6 +684,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         if (leaseGroup != null) {
+             this.goldleaf$setOffHeapLeaseGroup(leaseGroup);
+         }
++        for (final LevelChunkSection sec : this.sections) {
++            if (sec != null) {
++                sec.paper$setUnpublishedProto(false);
++                final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> secBacking = sec.paper$getColdBackingDirect();
++                if (secBacking != null) {
++                    secBacking.sealExclusiveFlatMutable();
++                }
++            }
++        }
++        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.adoptChunkSectionLeases(this);
+         // GoldLeaf end - transfer direct WaveChunkArena slot & chunk-level off-heap lease group ownership
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 9163696954d82964d52b0726de8e10f71da71e95..f93e4f7a555f106127193c2b63e5876b024218be 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -17,6 +17,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private volatile @org.jspecify.annotations.Nullable PalettedContainer<BlockState> states;
+     private volatile ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$directBacking;
+     private volatile @org.jspecify.annotations.Nullable BlockState paper$uniformState;
++    private boolean paper$unpublishedProto;
+     private @org.jspecify.annotations.Nullable PalettedContainerFactory paper$lazyFactory;
+     private net.minecraft.world.level.@org.jspecify.annotations.Nullable Level paper$lazyLevel;
+     private net.minecraft.world.level.@org.jspecify.annotations.Nullable ChunkPos paper$lazyPos;
+@@ -413,6 +414,14 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.states != null;
+     }
+ 
++    public boolean paper$isUnpublishedProto() {
++        return this.paper$unpublishedProto;
++    }
++
++    public void paper$setUnpublishedProto(final boolean unpublishedProto) {
++        this.paper$unpublishedProto = unpublishedProto;
++    }
++
+     public ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$getDirectBacking() {
+         final PalettedContainer<BlockState> s = this.states;
+         return s != null ? s.paper$getColdBacking() : this.paper$directBacking;
+@@ -547,10 +556,24 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         final PalettedContainer<BlockState> s = this.states;
+         if (s != null) {
+             s.set((ly << 8) | (lz << 4) | lx, state);
+-        } else if (this.paper$directBacking != null) {
+-            this.paper$directBacking.set(lx, ly, lz, state);
+         } else {
+-            this.getStates().set((ly << 8) | (lz << 4) | lx, state);
++            ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++            if (this.paper$unpublishedProto && (backing == null || !backing.isFeatureWorkingBacking())) {
++                final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> working =
++                    ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAcquireFeatureWorkingBacking(
++                        this, backing, backing == null ? this.paper$uniformState : null
++                    );
++                if (working != null) {
++                    this.paper$directBacking = working;
++                    this.paper$uniformState = null;
++                    backing = working;
++                }
++            }
++            if (backing != null) {
++                backing.set(lx, ly, lz, state);
++            } else {
++                this.getStates().set((ly << 8) | (lz << 4) | lx, state);
++            }
+         }
+         this.goldleaf$lightOpacityHint = LIGHT_OPACITY_HINT_MIXED;
+         this.paper$sectionEpoch++;
+@@ -767,6 +790,55 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return s != null ? s.get(sectionX, sectionY, sectionZ) : this.paper$getBlockStateDirect(sectionX, sectionY, sectionZ);
+     }
+ 
++    public final BlockState paper$getBlockStateByIndex(final int index) {
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            return s.get(index);
++        }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++        if (backing != null) {
++            return backing.getByIndex(index);
++        }
++        final BlockState uniform = this.paper$uniformState;
++        return uniform != null ? uniform : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++    }
++
++    public void paper$swapDirectBacking(
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> promoted
++    ) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prev = this.paper$directBacking;
++        this.paper$directBacking = promoted;
++        this.paper$uniformState = null;
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.paper$attachColdBacking(promoted, promoted.uniformFallback());
++        } else if (prev != null && prev != promoted) {
++            prev.onDetachedFromContainer();
++        }
++    }
++
++    public void paper$swapDirectBackingWithoutDetachingPrev(
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> next
++    ) {
++        this.paper$directBacking = next;
++        this.paper$uniformState = null;
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.paper$attachColdBacking(next, next.uniformFallback());
++        }
++        this.goldleaf$lightOpacityHint = next.lightOpacityHint();
++    }
++
++    public void paper$restoreUniformWithoutDetachingPrev(final BlockState uniformState) {
++        this.paper$directBacking = null;
++        this.paper$uniformState = uniformState;
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.paper$installUniform(uniformState);
++        }
++        this.goldleaf$lightOpacityHint = computeUniformLightOpacityHint(uniformState);
++    }
++
+     private BlockState paper$getBlockStateDirect(final int sectionX, final int sectionY, final int sectionZ) {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
+         if (backing != null) {
+@@ -847,11 +919,24 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 previous = s.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
+             }
+         } else {
+-            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++            ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
+             if (backing != null) {
+-                previous = backing.getByIndex((sectionY << 8) | (sectionZ << 4) | sectionX);
+-                if (previous != state) {
+-                    backing.set(sectionX, sectionY, sectionZ, state);
++                if (this.paper$unpublishedProto && !backing.isFeatureWorkingBacking()) {
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> working =
++                        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAcquireFeatureWorkingBacking(this, backing, null);
++                    if (working != null) {
++                        this.paper$directBacking = working;
++                        backing = working;
++                    }
++                }
++                previous = backing.getAndSet(sectionX, sectionY, sectionZ, state);
++                if (previous != state && !backing.isFeatureWorkingBacking() && backing.shouldPromoteToExclusiveFlatOffHeap()) {
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> promoted =
++                        backing.tryPromoteToExclusiveFlatOffHeap();
++                    if (promoted != null) {
++                        this.paper$directBacking = promoted;
++                        backing.onDetachedFromContainer();
++                    }
+                 }
+             } else {
+                 final BlockState uniform = this.paper$uniformState;
+@@ -859,11 +944,50 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 if (current == state) {
+                     return current;
+                 }
+-                final PalettedContainer<BlockState> materialized = this.getStates();
+-                if (checkThreading) {
+-                    previous = materialized.getAndSet(sectionX, sectionY, sectionZ, state);
++                if (this.paper$unpublishedProto) {
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> working =
++                        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAcquireFeatureWorkingBacking(this, null, current);
++                    if (working != null) {
++                        this.paper$directBacking = working;
++                        this.paper$uniformState = null;
++                        previous = working.getAndSet(sectionX, sectionY, sectionZ, state);
++                    } else {
++                        final int pos12 = (sectionY << 8) | (sectionZ << 4) | sectionX;
++                        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> offHeap =
++                            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAllocateOffHeapFlatFromUniform(
++                                current, state, pos12, false
++                            );
++                        if (offHeap != null) {
++                            this.paper$directBacking = offHeap;
++                            this.paper$uniformState = null;
++                            previous = current;
++                        } else {
++                            final PalettedContainer<BlockState> materialized = this.getStates();
++                            if (checkThreading) {
++                                previous = materialized.getAndSet(sectionX, sectionY, sectionZ, state);
++                            } else {
++                                previous = materialized.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++                            }
++                        }
++                    }
+                 } else {
+-                    previous = materialized.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++                    final int pos12 = (sectionY << 8) | (sectionZ << 4) | sectionX;
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> offHeap =
++                        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAllocateOffHeapFlatFromUniform(
++                            current, state, pos12, false
++                        );
++                    if (offHeap != null) {
++                        this.paper$directBacking = offHeap;
++                        this.paper$uniformState = null;
++                        previous = current;
++                    } else {
++                        final PalettedContainer<BlockState> materialized = this.getStates();
++                        if (checkThreading) {
++                            previous = materialized.getAndSet(sectionX, sectionY, sectionZ, state);
++                        } else {
++                            previous = materialized.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/net/minecraft/world/level/chunk/ProtoChunk.java b/net/minecraft/world/level/chunk/ProtoChunk.java
+index a59c4ef105517a26160d1579484b5e8cab2f990b..139510f7c89932449e44b7f36cb61791dd779d4a 100644
+--- a/net/minecraft/world/level/chunk/ProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ProtoChunk.java
+@@ -72,7 +72,7 @@ public class ProtoChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+ 
+         if (!section.hasOnlyAir()) {
+             final int index = (x & 15) | ((z & 15) << 4) | ((y & 15) << (4+4));
+-            return section.getStates().get(index);
++            return section.paper$getBlockStateByIndex(index);
+         }
+ 
+         return AIR_BLOCKSTATE;
+@@ -91,7 +91,7 @@ public class ProtoChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+ 
+         if (!section.hasOnlyAir()) {
+             final int index = (x & 15) | ((z & 15) << 4) | ((y & 15) << (4+4));
+-            return section.getStates().get(index).getFluidState();
++            return section.paper$getBlockStateByIndex(index).getFluidState();
+         }
+ 
+         return AIR_FLUIDSTATE;
+diff --git a/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java b/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
+index 6505a4e0b89cbe489c454e900ef7e7c2c5cf5f78..d67fec2b3a9ffe9308e1e36d9b069871ed7f5ad0 100644
+--- a/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
++++ b/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
+@@ -206,11 +206,16 @@ public class ChunkStatusTasks {
+         final long startNanos = System.nanoTime();
+         ServerLevel level = context.level();
+         WorldGenRegion region = new WorldGenRegion(level, chunks, step, chunk);
+-        if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
+-            context.generator().applyBiomeDecoration(region, chunk, level.structureManager().forWorldGenRegion(region));
+-        }
++        final Object workingScope = io.papermc.paper.spi.PaperWorldgenSpi.beginFeaturesWorkingScope(region, chunk);
++        try {
++            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
++                context.generator().applyBiomeDecoration(region, chunk, level.structureManager().forWorldGenRegion(region));
++            }
+ 
+-        Blender.generateBorderTicks(region, chunk);
++            Blender.generateBorderTicks(region, chunk);
++        } finally {
++            io.papermc.paper.spi.PaperWorldgenSpi.endFeaturesWorkingScope(workingScope);
++        }
+         io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+             io.papermc.paper.spi.PaperWorldgenSpi.STAGE_FEATURES, System.nanoTime() - startNanos
+         );
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 63735a6c4c1db972868b89e9af3a43fbaec2aba2..15a726657067134896887ebea5f0d55270311074 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -132,12 +132,19 @@ public interface Aquifer {
+         private final int gridSizeZ;
+         private final DensitySampler.Bound surfaceLevel;
+         private final Long2IntMap surfaceLevelCache = new Long2IntOpenHashMap();
+-        // GoldLeaf start - bounded shared per-seed surfaceLevel cache (eliminates 13x redundant CPU evals across chunks)
+-        private static final java.util.Map<PositionalRandomFactory, java.util.concurrent.ConcurrentHashMap<Long, Integer>> SHARED_SURFACE_CACHES =
++        // GoldLeaf start - lock-free fixed-size direct-mapped primitive surfaceLevel cache (zero boxing, zero CHM TreeBin)
++        private static final int SHARED_SURFACE_CACHE_BITS = 14;
++        private static final int SHARED_SURFACE_CACHE_SIZE = 1 << SHARED_SURFACE_CACHE_BITS; // 16384 * 8B = 128 KiB
++        private static final int SHARED_SURFACE_CACHE_SHIFT = 64 - SHARED_SURFACE_CACHE_BITS;
++        private static final long SURFACE_KEY_MASK = 0xFFFF_FFFF_FFFFL;
++        private static final int SURFACE_COORD_LIMIT = 8_000_000;
++        private static final int SURFACE_VAL_BIAS = 32768;
++        private static final java.lang.invoke.VarHandle LONG_ARRAY_VH =
++            java.lang.invoke.MethodHandles.arrayElementVarHandle(long[].class);
++        private static final java.util.Map<PositionalRandomFactory, long[]> SHARED_SURFACE_CACHES =
+             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+-        private static final int SHARED_SURFACE_CACHE_MAX = 65536;
+-        private final java.util.concurrent.ConcurrentHashMap<Long, Integer> sharedSurfaceCache;
+-        // GoldLeaf end - bounded shared per-seed surfaceLevel cache
++        private final long[] sharedSurfaceTable;
++        // GoldLeaf end - lock-free fixed-size direct-mapped primitive surfaceLevel cache
+         private static final int[][] SURFACE_SAMPLING_OFFSETS_IN_CHUNKS = new int[][]{
+             {0, 0}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-3, 0}, {-2, 0}, {-1, 0}, {1, 0}, {-2, 1}, {-1, 1}, {0, 1}, {1, 1}
+         };
+@@ -155,16 +162,13 @@ public interface Aquifer {
+             this.lavaNoise = cachingSamplers.get(config.lavaNoise());
+             this.exclusion = cachingSamplers.get(config.exclusion());
+             this.surfaceLevel = cachingSamplers.get(config.surfaceLevel());
+-            java.util.concurrent.ConcurrentHashMap<Long, Integer> shared;
++            long[] shared;
+             synchronized (SHARED_SURFACE_CACHES) {
+                 shared = SHARED_SURFACE_CACHES.computeIfAbsent(
+-                    positionalRandomFactory, k -> new java.util.concurrent.ConcurrentHashMap<>(4096)
++                    positionalRandomFactory, k -> new long[SHARED_SURFACE_CACHE_SIZE]
+                 );
+             }
+-            if (shared.size() > SHARED_SURFACE_CACHE_MAX) {
+-                shared.clear();
+-            }
+-            this.sharedSurfaceCache = shared;
++            this.sharedSurfaceTable = shared;
+             this.positionalRandomFactory = positionalRandomFactory;
+             this.minGridX = gridX(volume.minBlockX() + -5) + 0;
+             this.globalFluidPicker = globalFluidPicker;
+@@ -187,22 +191,49 @@ public interface Aquifer {
+             this.skipSamplingAboveY = fromGridY(skipSamplingAboveGridY, 11) - 1;
+         }
+ 
++        private int lookupSharedSurface(final int qx, final int qz) {
++            if (qx < -SURFACE_COORD_LIMIT || qx > SURFACE_COORD_LIMIT || qz < -SURFACE_COORD_LIMIT || qz > SURFACE_COORD_LIMIT) {
++                return Integer.MIN_VALUE;
++            }
++            final long keyBits = (qx & 0xFF_FFFFL) | ((qz & 0xFF_FFFFL) << 24);
++            final int slot = (int)((keyBits * 0x9E3779B97F4A7C15L) >>> SHARED_SURFACE_CACHE_SHIFT);
++            final long word = (long)LONG_ARRAY_VH.getOpaque(this.sharedSurfaceTable, slot);
++            if (word != 0L && (word & SURFACE_KEY_MASK) == keyBits) {
++                return (int)(word >>> 48) - SURFACE_VAL_BIAS;
++            }
++            return Integer.MIN_VALUE;
++        }
++
++        private void storeSharedSurface(final int qx, final int qz, final int val) {
++            if (qx < -SURFACE_COORD_LIMIT || qx > SURFACE_COORD_LIMIT
++                || qz < -SURFACE_COORD_LIMIT || qz > SURFACE_COORD_LIMIT
++                || val <= -SURFACE_VAL_BIAS || val >= SURFACE_VAL_BIAS) {
++                return;
++            }
++            final long keyBits = (qx & 0xFF_FFFFL) | ((qz & 0xFF_FFFFL) << 24);
++            final int slot = (int)((keyBits * 0x9E3779B97F4A7C15L) >>> SHARED_SURFACE_CACHE_SHIFT);
++            final long word = keyBits | (((long)(val + SURFACE_VAL_BIAS)) << 48);
++            LONG_ARRAY_VH.setOpaque(this.sharedSurfaceTable, slot, word);
++        }
++
+         private int surfaceLevel(final int blockX, final int blockZ) {
+-            int quantizedX = QuartPos.toBlock(QuartPos.fromBlock(blockX));
+-            int quantizedZ = QuartPos.toBlock(QuartPos.fromBlock(blockZ));
++            int qx = QuartPos.fromBlock(blockX);
++            int qz = QuartPos.fromBlock(blockZ);
++            int quantizedX = QuartPos.toBlock(qx);
++            int quantizedZ = QuartPos.toBlock(qz);
+             final long key = ChunkPos.pack(quantizedX, quantizedZ);
+             final int local = this.surfaceLevelCache.getOrDefault(key, Integer.MIN_VALUE);
+             if (local != Integer.MIN_VALUE) {
+                 return local;
+             }
+-            final Integer cached = this.sharedSurfaceCache.get(key);
+-            if (cached != null) {
+-                this.surfaceLevelCache.put(key, cached.intValue());
+-                return cached.intValue();
++            final int cached = this.lookupSharedSurface(qx, qz);
++            if (cached != Integer.MIN_VALUE) {
++                this.surfaceLevelCache.put(key, cached);
++                return cached;
+             }
+             final int computed = Mth.floor(this.surfaceLevel.sampleValue(quantizedX, 0, quantizedZ));
+             this.surfaceLevelCache.put(key, computed);
+-            this.sharedSurfaceCache.putIfAbsent(key, computed);
++            this.storeSharedSurface(qx, qz, computed);
+             return computed;
+         }
+ 
+@@ -216,17 +247,15 @@ public interface Aquifer {
+             for (int qz = minQuartZ; qz <= maxQuartZ && allCached; qz++) {
+                 final int bz = QuartPos.toBlock(qz);
+                 for (int qx = minQuartX; qx <= maxQuartX; qx++) {
+-                    final int bx = QuartPos.toBlock(qx);
+-                    final long key = ChunkPos.pack(bx, bz);
+-                    final Integer cached = this.sharedSurfaceCache.get(key);
+-                    if (cached == null) {
++                    final int cached = this.lookupSharedSurface(qx, qz);
++                    if (cached == Integer.MIN_VALUE) {
+                         allCached = false;
+                         break;
+                     }
+-                    final int val = cached.intValue();
+-                    this.surfaceLevelCache.put(key, val);
+-                    if (val > maxY) {
+-                        maxY = val;
++                    final int bx = QuartPos.toBlock(qx);
++                    this.surfaceLevelCache.put(ChunkPos.pack(bx, bz), cached);
++                    if (cached > maxY) {
++                        maxY = cached;
+                     }
+                 }
+             }
+@@ -243,9 +272,10 @@ public interface Aquifer {
+                 for (int z = 0; z < volume.sizeZ(); z++) {
+                     for (int x = 0; x < volume.sizeX(); x++) {
+                         int surfaceLevel = Mth.floor(buffer.get(volume.indexUnchecked(x, 0, z)));
+-                        final long key = ChunkPos.pack(volume.blockX(x), volume.blockZ(z));
+-                        this.surfaceLevelCache.put(key, surfaceLevel);
+-                        this.sharedSurfaceCache.putIfAbsent(key, surfaceLevel);
++                        final int bx = volume.blockX(x);
++                        final int bz = volume.blockZ(z);
++                        this.surfaceLevelCache.put(ChunkPos.pack(bx, bz), surfaceLevel);
++                        this.storeSharedSurface(QuartPos.fromBlock(bx), QuartPos.fromBlock(bz), surfaceLevel);
+                         if (surfaceLevel > maxY) {
+                             maxY = surfaceLevel;
+                         }
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index 3ed8479379ebde1d8e34122026645e12a8e49683..c3bcd1f8d45667bc075038e3ddac9f4cadd70e01 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -270,6 +270,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         this.generateCarversLazy(chunk, blender, () -> noiseChunk, randomState, biomeManager, carverBiomeRegion, materialRule);
+     }
+ 
++    // GoldLeaf start - ThreadLocal CarvingMask reuse (zero 12 KiB BitSet alloc per chunk)
++    private static final ThreadLocal<CarvingMask> GOLDLEAF_CARVING_MASK = new ThreadLocal<>();
++    // GoldLeaf end - ThreadLocal CarvingMask reuse
++
+     private void generateCarversLazy(
+         final ChunkAccess chunk,
+         final Blender blender,
+@@ -284,8 +288,20 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+             ChunkPos pos = chunk.getPos();
+             WorldGenerationContext context = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration(), carverBiomeRegion.getMinecraftWorld());
+             int protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7;
++            int minMaskY = context.getMinGenY() + 1;
+             int maxY = context.getMinGenY() + context.getGenDepth() - 1 - protectedBlocksOnTop;
+-            CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
++            // GoldLeaf start - rent ThreadLocal CarvingMask (re-entrancy safe via take/restore)
++            CarvingMask mask = GOLDLEAF_CARVING_MASK.get();
++            if (mask != null) {
++                GOLDLEAF_CARVING_MASK.set(null);
++                if (!mask.goldleaf$reset(minMaskY, maxY)) {
++                    mask = new CarvingMask(minMaskY, maxY);
++                }
++            } else {
++                mask = new CarvingMask(minMaskY, maxY);
++            }
++            try {
++            // GoldLeaf end - rent ThreadLocal CarvingMask
+             final long carverMaskStart = System.nanoTime();
+             final java.util.List<WorldCarver> uniformCarvers = this.goldleaf$getUniformCarvers();
+             final long baseSeed = carverBiomeRegion.getSeed();
+@@ -317,30 +333,46 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+             } else {
+                 BiomeResolver biomeResolver = this.biomeSource.createUncachedResolver(randomState);
+                 for (int dx = -8; dx <= 8; dx++) {
++                    final int sx = pos.x() + dx;
+                     for (int dz = -8; dz <= 8; dz++) {
+-                        ChunkPos sourcePos = new ChunkPos(pos.x() + dx, pos.z() + dz);
++                        final int sz = pos.z() + dz;
+                         BiomeGenerationSettings sourceBiomeGenerationSettings;
+                         if (carverBiomeRegion != null) {
+-                            ChunkAccess carverCenterChunk = carverBiomeRegion.getChunk(sourcePos.x(), sourcePos.z());
++                            ChunkAccess carverCenterChunk = carverBiomeRegion.getChunk(sx, sz);
+                             // MC 26.3: ChunkAccess#carverBiome has no non-deprecated replacement.
+                             @SuppressWarnings("deprecation")
+-                            final BiomeGenerationSettings cachedBiomeSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
++                            final BiomeGenerationSettings cachedBiomeSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sx, sz));
+                             sourceBiomeGenerationSettings = cachedBiomeSettings;
+                         } else {
+-                            sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
++                            sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sx, sz);
+                         }
+ 
+                         Iterable<Holder<WorldCarver>> carvers = sourceBiomeGenerationSettings.getCarvers();
+-                        int index = 0;
+-
+-                        for (Holder<WorldCarver> carverHolder : carvers) {
+-                            WorldCarver carver = carverHolder.value();
+-                            random.setLargeFeatureSeed(baseSeed + index, sourcePos.x(), sourcePos.z());
+-                            if (carver.isStartChunk(random)) {
+-                                carver.carve(context, random, pos, sourcePos, mask);
++                        ChunkPos sourcePos = null;
++                        if (carvers instanceof net.minecraft.core.HolderSet<WorldCarver> carverSet) {
++                            for (int index = 0, carverCount = carverSet.size(); index < carverCount; index++) {
++                                WorldCarver carver = carverSet.get(index).value();
++                                random.setLargeFeatureSeed(baseSeed + index, sx, sz);
++                                if (carver.isStartChunk(random)) {
++                                    if (sourcePos == null) {
++                                        sourcePos = new ChunkPos(sx, sz);
++                                    }
++                                    carver.carve(context, random, pos, sourcePos, mask);
++                                }
++                            }
++                        } else {
++                            int index = 0;
++                            for (Holder<WorldCarver> carverHolder : carvers) {
++                                WorldCarver carver = carverHolder.value();
++                                random.setLargeFeatureSeed(baseSeed + index, sx, sz);
++                                if (carver.isStartChunk(random)) {
++                                    if (sourcePos == null) {
++                                        sourcePos = new ChunkPos(sx, sz);
++                                    }
++                                    carver.carve(context, random, pos, sourcePos, mask);
++                                }
++                                index++;
+                             }
+-
+-                            index++;
+                         }
+                     }
+                 }
+@@ -366,6 +398,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 }
+             }
+             io.papermc.paper.spi.PaperWorldgenSpi.tryPrimePostCarverHeightmaps(chunk, carvedMotionDiff);
++            } finally {
++                mask.goldleaf$clear();
++                GOLDLEAF_CARVING_MASK.set(mask);
++            }
+         } else {
+             io.papermc.paper.spi.PaperWorldgenSpi.tryPrimePostCarverHeightmaps(chunk, false);
+         }
+@@ -481,8 +517,12 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+     }
+ 
+     private BiomeGenerationSettings getBiomeGenerationSettingsForCarver(final BiomeResolver biomeResolver, final ChunkPos sourcePos) {
+-        int quartX = QuartPos.fromBlock(sourcePos.getMinBlockX());
+-        int quartZ = QuartPos.fromBlock(sourcePos.getMinBlockZ());
++        return this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos.x(), sourcePos.z());
++    }
++
++    private BiomeGenerationSettings getBiomeGenerationSettingsForCarver(final BiomeResolver biomeResolver, final int chunkX, final int chunkZ) {
++        int quartX = QuartPos.fromBlock(SectionPos.sectionToBlockCoord(chunkX));
++        int quartZ = QuartPos.fromBlock(SectionPos.sectionToBlockCoord(chunkZ));
+         return this.getBiomeGenerationSettings(biomeResolver.getNoiseBiome(quartX, 0, quartZ));
+     }
+ 
+@@ -644,9 +684,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         // Paper end - async TERRAIN acceleration SPI
+         return CompletableFuture.supplyAsync(() -> {
+             ProfilerFiller profiler = Profiler.get();
+-
+-            try (NoiseChunk noiseChunk = this.createNoiseChunk(chunk, structureManager, blender, randomState, noiseSettings)) {
+-                DensityVolume volume = noiseChunk.volume();
++            // GoldLeaf start - lazy NoiseChunk on synchronous TERRAIN path (skip NoiseChunk + Aquifer when C11 handled terrain+surface and carvers are empty)
++            final DensityVolume volume = chunkVolume(chunk, noiseSettings);
++            final NoiseChunk[] holder = new NoiseChunk[1];
++            final java.util.function.Supplier<NoiseChunk> noiseSupplier = () -> {
++                if (holder[0] == null) {
++                    holder[0] = this.createNoiseChunk(chunk, structureManager, blender, randomState, noiseSettings);
++                }
++                return holder[0];
++            };
++            final java.util.function.Supplier<NoiseChunk> carverNoiseSupplier = () -> {
++                if (holder[0] == null) {
++                    holder[0] = new NoiseChunk(randomState, null, this.settings.value(), this.globalFluidPicker.get(), blender, volume);
++                }
++                return holder[0];
++            };
++            try {
+                 int topSectionIndex = chunk.getSectionIndex(volume.maxBlockY());
+                 int bottomSectionIndex = chunk.getSectionIndex(volume.minBlockY());
+                 Set<LevelChunkSection> sections = Sets.newHashSet();
+@@ -675,7 +728,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                     }
+                     if (!acceleratedTerrain && (customGenerator == null || customGenerator.shouldGenerateNoise(chunk))) // Paper - Bukkit chunk generator callbacks
+                     // Paper end - thin TERRAIN acceleration SPI
+-                    this.doFill(noiseChunk, chunk);
++                    this.doFill(noiseSupplier.get(), chunk);
+                 } finally {
+                     for (LevelChunkSection section : sections) {
+                         section.release();
+@@ -692,7 +745,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 try (Zone var41 = profiler.zone("buildSurface")) {
+                     if (!io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk)
+                         && (customGenerator == null || customGenerator.shouldGenerateSurface(chunk))) // Paper - Bukkit chunk generator callbacks
+-                    this.buildSurface(chunk, noiseChunk, randomState, biomeManager, possibleBiomes, materialRule, structureManager.level.getMinecraftWorld()); // Paper - Flat bedrock generator settings
++                    this.buildSurface(chunk, noiseSupplier.get(), randomState, biomeManager, possibleBiomes, materialRule, structureManager.level.getMinecraftWorld()); // Paper - Flat bedrock generator settings
+                 }
+                 io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+                     io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, System.nanoTime() - surfStart
+@@ -701,8 +754,9 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+ 
+                 final long carvStart = System.nanoTime();
+                 try (Zone var42 = profiler.zone("generateCarvers")) {
+-                    if (customGenerator == null || customGenerator.shouldGenerateCaves(chunk)) // Paper - Bukkit chunk generator callbacks
+-                    this.generateCarvers(chunk, blender, noiseChunk, randomState, biomeManager, carverBiomeRegion, materialRule);
++                    if (!io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk)
++                        && (customGenerator == null || customGenerator.shouldGenerateCaves(chunk))) // Paper - Bukkit chunk generator callbacks
++                    this.generateCarversLazy(chunk, blender, carverNoiseSupplier, randomState, biomeManager, carverBiomeRegion, materialRule);
+                 }
+                 io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+                     io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_CARVERS, System.nanoTime() - carvStart
+@@ -710,7 +764,12 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 if (customGenerator != null) customGenerator.applyCarvers(chunk); // Paper - Bukkit chunk generator callbacks
+ 
+                 return chunk;
++            } finally {
++                if (holder[0] != null) {
++                    holder[0].close();
++                }
+             }
++            // GoldLeaf end - lazy NoiseChunk on synchronous TERRAIN path
+         }, Runnable::run); // Paper - rewrite chunk system
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+index 0e6ce5959bc89b023de451c5fa8c12de1696897c..6c4bf60a2744111752a10d0b7a14b895b5c727ef 100644
+--- a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
++++ b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+@@ -20,6 +20,12 @@ public interface PositionalRandomFactory {
+ 
+     RandomSource at(final int x, final int y, final int z);
+ 
++    // GoldLeaf start - zero-alloc single positional float query
++    default float goldleaf$nextFloatAt(final int x, final int y, final int z) {
++        return this.at(x, y, z).nextFloat();
++    }
++    // GoldLeaf end - zero-alloc single positional float query
++
+     @VisibleForTesting
+     void parityConfigString(StringBuilder sb);
+ }
+diff --git a/net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java b/net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
+index 434e1716d073c8d9e52f2c666550d2c3ae4b1a99..6feebb898f6ed1f5875075ad0c94337e049526dc 100644
+--- a/net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
++++ b/net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus.java
+@@ -33,7 +33,17 @@ public class Xoroshiro128PlusPlus {
+         return result;
+     }
+ 
+-    // GoldLeaf start - GPU ore-vein RNG state snapshot
++    // GoldLeaf start - GPU ore-vein RNG state snapshot & zero-alloc seed reset
++    public void goldleaf$resetSeed(final long seedLo, final long seedHi) {
++        if ((seedLo | seedHi) == 0L) {
++            this.seedLo = -7046029254386353131L;
++            this.seedHi = 7640891576956012809L;
++        } else {
++            this.seedLo = seedLo;
++            this.seedHi = seedHi;
++        }
++    }
++
+     public long goldleaf$seedLo() {
+         return this.seedLo;
+     }
+@@ -41,5 +51,5 @@ public class Xoroshiro128PlusPlus {
+     public long goldleaf$seedHi() {
+         return this.seedHi;
+     }
+-    // GoldLeaf end - GPU ore-vein RNG state snapshot
++    // GoldLeaf end - GPU ore-vein RNG state snapshot & zero-alloc seed reset
+ }
+diff --git a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+index d9df67c007758bb4604e41afb7cada714fa6b77d..8d25df49014b0028d7b2428be2e0783d1bdfcffb 100644
+--- a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
++++ b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+@@ -43,7 +43,14 @@ public class XoroshiroRandomSource implements RandomSource {
+ 
+     @Override
+     public void setSeed(final long seed) {
+-        this.randomNumberGenerator = new Xoroshiro128PlusPlus(RandomSupport.upgradeSeedTo128bit(seed));
++        // GoldLeaf start - in-place setSeed (zero Seed128bit / Xoroshiro128PlusPlus alloc)
++        final long unmixedLo = seed ^ 7640891576956012809L;
++        final long unmixedHi = unmixedLo + -7046029254386353131L;
++        this.randomNumberGenerator.goldleaf$resetSeed(
++            RandomSupport.mixStafford13(unmixedLo),
++            RandomSupport.mixStafford13(unmixedHi)
++        );
++        // GoldLeaf end - in-place setSeed
+         if (this.gaussianSource != null) { // GoldLeaf - Wave 1 lazy MarsagliaPolarGaussian allocation
+             this.gaussianSource.reset();
+         }
+@@ -150,6 +157,20 @@ public class XoroshiroRandomSource implements RandomSource {
+             return new XoroshiroRandomSource(randomSeed, this.seedHi);
+         }
+ 
++        // GoldLeaf start - zero-alloc single positional float query
++        @Override
++        public float goldleaf$nextFloatAt(final int x, final int y, final int z) {
++            long s0 = Mth.getSeed(x, y, z) ^ this.seedLo;
++            long s1 = this.seedHi;
++            if ((s0 | s1) == 0L) {
++                s0 = -7046029254386353131L;
++                s1 = 7640891576956012809L;
++            }
++            final long nextLong = Long.rotateLeft(s0 + s1, 17) + s0;
++            return (float)(nextLong >>> 40) * FLOAT_UNIT;
++        }
++        // GoldLeaf end - zero-alloc single positional float query
++
+         @Override
+         public RandomSource fromHashOf(final String name) {
+             RandomSupport.Seed128bit seed = RandomSupport.seedFromHashOf(name);
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
+index 0699bfa9b60ca324aeb7b1e89f84ec832dd8690e..59e238a78edaecd0a4eed7d09d3d42cb5205394e 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
+@@ -14,8 +14,9 @@ public class AllOfPredicate extends CombiningPredicate {
+ 
+     @Override
+     public boolean test(final LevelAccessor level, final BlockPos origin) {
+-        for (BlockPredicate predicate : this.predicates) {
+-            if (!predicate.test(level, origin)) {
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            if (!list.get(i).test(level, origin)) {
+                 return false;
+             }
+         }
+@@ -23,6 +24,47 @@ public class AllOfPredicate extends CombiningPredicate {
+         return true;
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            if (!list.get(i).goldleaf$testAt(level, x, y, z, scratch)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    @Override
++    public int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        boolean allTrue = true;
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            final int r = list.get(i).goldleaf$testUniformColumn(uniformState, spanLo, spanHi, boxMinY, boxMaxY);
++            if (r == 0) {
++                return 0;
++            }
++            if (r < 0) {
++                allTrue = false;
++            }
++        }
++        return allTrue ? 1 : -1;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     @Override
+     public BlockPredicateType<?> type() {
+         return BlockPredicateType.ALL_OF;
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
+index 66feb65a5e2ba2f1fed787ef6ae06df6e1cb5b13..3a4fe41efc4c9402b2dc6f3cdbe6c9e4d58c9b76 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
+@@ -14,8 +14,9 @@ public class AnyOfPredicate extends CombiningPredicate {
+ 
+     @Override
+     public boolean test(final LevelAccessor level, final BlockPos origin) {
+-        for (BlockPredicate predicate : this.predicates) {
+-            if (predicate.test(level, origin)) {
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            if (list.get(i).test(level, origin)) {
+                 return true;
+             }
+         }
+@@ -23,6 +24,47 @@ public class AnyOfPredicate extends CombiningPredicate {
+         return false;
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            if (list.get(i).goldleaf$testAt(level, x, y, z, scratch)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    @Override
++    public int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        boolean allFalse = true;
++        final List<BlockPredicate> list = this.predicates;
++        for (int i = 0, len = list.size(); i < len; i++) {
++            final int r = list.get(i).goldleaf$testUniformColumn(uniformState, spanLo, spanHi, boxMinY, boxMaxY);
++            if (r == 1) {
++                return 1;
++            }
++            if (r < 0) {
++                allFalse = false;
++            }
++        }
++        return allFalse ? 0 : -1;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     @Override
+     public BlockPredicateType<?> type() {
+         return BlockPredicateType.ANY_OF;
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java
+index f9ec77cf60a0b6b68f856838523a5e888632d780..6582e9638b0815475f3ecdcc2f71f8647dd1e155 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java
+@@ -25,6 +25,33 @@ public interface BlockPredicate extends BiPredicate<LevelAccessor, BlockPos> {
+ 
+     BlockPredicateType<?> type();
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    default boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        return this.test(level, scratch.set(x, y, z));
++    }
++
++    /**
++     * Evaluates this predicate against a uniform BlockState covering [boxMinY..boxMaxY] for every y in [spanLo..spanHi].
++     * Returns 1 if definitely true for all y in [spanLo..spanHi], 0 if definitely false for all y, or -1 if
++     * position-dependent or offset exits [boxMinY..boxMaxY].
++     */
++    default int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        return -1;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     static BlockPredicate allOf(final List<BlockPredicate> predicates) {
+         return new AllOfPredicate(predicates);
+     }
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/HasSturdyFacePredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/HasSturdyFacePredicate.java
+index 1ab80cd86556b8ab6cdda4660dfa5ad7be618949..03e357d95deccaede95d3e305ee8c66b930f561c 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/HasSturdyFacePredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/HasSturdyFacePredicate.java
+@@ -8,7 +8,18 @@ import net.minecraft.core.Vec3i;
+ import net.minecraft.world.level.LevelAccessor;
+ 
+ public class HasSturdyFacePredicate implements BlockPredicate {
++    private static final class ScratchPos {
++        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        boolean inUse;
++    }
++
++    private static final ThreadLocal<ScratchPos> SCRATCH_POS = ThreadLocal.withInitial(ScratchPos::new);
++
+     private final Vec3i offset;
++    private final boolean zeroOffset;
++    private final int offX;
++    private final int offY;
++    private final int offZ;
+     private final Direction direction;
+     public static final MapCodec<HasSturdyFacePredicate> CODEC = RecordCodecBuilder.mapCodec(
+         i -> i.group(
+@@ -20,15 +31,69 @@ public class HasSturdyFacePredicate implements BlockPredicate {
+ 
+     public HasSturdyFacePredicate(final Vec3i offset, final Direction direction) {
+         this.offset = offset;
++        this.offX = offset.getX();
++        this.offY = offset.getY();
++        this.offZ = offset.getZ();
++        this.zeroOffset = (this.offX | this.offY | this.offZ) == 0;
+         this.direction = direction;
+     }
+ 
+     @Override
+     public boolean test(final LevelAccessor level, final BlockPos origin) {
++        if (this.zeroOffset) {
++            return level.getBlockState(origin).isFaceSturdy(level, origin, this.direction);
++        }
++        final ScratchPos scratch = SCRATCH_POS.get();
++        if (!scratch.inUse) {
++            scratch.inUse = true;
++            try {
++                final BlockPos.MutableBlockPos testPosition = scratch.pos.set(
++                    origin.getX() + this.offX,
++                    origin.getY() + this.offY,
++                    origin.getZ() + this.offZ
++                );
++                return level.getBlockState(testPosition).isFaceSturdy(level, testPosition, this.direction);
++            } finally {
++                scratch.inUse = false;
++            }
++        }
+         BlockPos testPosition = origin.offset(this.offset);
+         return level.getBlockState(testPosition).isFaceSturdy(level, testPosition, this.direction);
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        scratch.set(x + this.offX, y + this.offY, z + this.offZ);
++        return level.getBlockState(scratch).isFaceSturdy(level, scratch, this.direction);
++    }
++
++    @Override
++    public int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        if ((this.offX | this.offZ) != 0 || !uniformState.goldleaf$hasShapeCache()) {
++            return -1;
++        }
++        final int minTestY = spanLo + this.offY;
++        final int maxTestY = spanHi + this.offY;
++        if (minTestY < boxMinY || maxTestY > boxMaxY) {
++            return -1;
++        }
++        return uniformState.isFaceSturdy(null, BlockPos.ZERO, this.direction) ? 1 : 0;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     @Override
+     public BlockPredicateType<?> type() {
+         return BlockPredicateType.HAS_STURDY_FACE;
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlocksPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlocksPredicate.java
+index ef5d1aefe1e425efd90216b2dc1fc985ff361c03..61a0afab94c99ad78ba0b2a91fff041824914791 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlocksPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlocksPredicate.java
+@@ -16,14 +16,75 @@ public class MatchingBlocksPredicate extends StateTestingPredicate {
+             .apply(i, MatchingBlocksPredicate::new)
+     );
+     private final HolderSet<Block> blocks;
++    // GoldLeaf start - direct Block reference fast-path avoiding HolderSet$Direct ImmutableCollections$SetN.probe
++    private final @org.jspecify.annotations.Nullable Block goldleaf$singleBlock;
++    private final Block @org.jspecify.annotations.Nullable [] goldleaf$smallBlocks;
++    private final it.unimi.dsi.fastutil.objects.@org.jspecify.annotations.Nullable ReferenceOpenHashSet<Block> goldleaf$blockSet;
++    private final boolean goldleaf$fastEmpty;
++    // GoldLeaf end - direct Block reference fast-path avoiding HolderSet$Direct ImmutableCollections$SetN.probe
+ 
+     public MatchingBlocksPredicate(final Vec3i offset, final HolderSet<Block> blocks) {
+         super(offset);
+         this.blocks = blocks;
++        Block single = null;
++        Block[] small = null;
++        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Block> set = null;
++        boolean empty = false;
++        if (blocks instanceof HolderSet.Direct<Block> direct) {
++            final int size = direct.size();
++            boolean allBound = true;
++            for (int i = 0; i < size; i++) {
++                if (!direct.get(i).isBound()) {
++                    allBound = false;
++                    break;
++                }
++            }
++            if (allBound) {
++                if (size == 0) {
++                    empty = true;
++                } else if (size == 1) {
++                    single = direct.get(0).value();
++                } else if (size <= 8) {
++                    small = new Block[size];
++                    for (int i = 0; i < size; i++) {
++                        small[i] = direct.get(i).value();
++                    }
++                } else {
++                    set = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(size);
++                    for (int i = 0; i < size; i++) {
++                        set.add(direct.get(i).value());
++                    }
++                }
++            }
++        }
++        this.goldleaf$singleBlock = single;
++        this.goldleaf$smallBlocks = small;
++        this.goldleaf$blockSet = set;
++        this.goldleaf$fastEmpty = empty;
+     }
+ 
+     @Override
+     protected boolean test(final BlockState state) {
++        if (this.goldleaf$singleBlock != null) {
++            return state.getBlock() == this.goldleaf$singleBlock;
++        }
++        final Block[] small = this.goldleaf$smallBlocks;
++        if (small != null) {
++            final Block b = state.getBlock();
++            for (int i = 0; i < small.length; i++) {
++                if (small[i] == b) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Block> set = this.goldleaf$blockSet;
++        if (set != null) {
++            return set.contains(state.getBlock());
++        }
++        if (this.goldleaf$fastEmpty) {
++            return false;
++        }
+         return state.is(this.blocks);
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/NotPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/NotPredicate.java
+index c635f592db36afecdfb19473489739d02ff70766..a71c7b34dadfbfacc827ab8a7882075900c8efec 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/NotPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/NotPredicate.java
+@@ -20,6 +20,31 @@ public class NotPredicate implements BlockPredicate {
+         return !this.predicate.test(level, origin);
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        return !this.predicate.goldleaf$testAt(level, x, y, z, scratch);
++    }
++
++    @Override
++    public int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        final int r = this.predicate.goldleaf$testUniformColumn(uniformState, spanLo, spanHi, boxMinY, boxMaxY);
++        return r < 0 ? -1 : (1 - r);
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     @Override
+     public BlockPredicateType<?> type() {
+         return BlockPredicateType.NOT;
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
+index 9e02ff85171f4dc90955c2d38e5207c71c3c9466..fad439d03cc9149f9879caa3673c2a796a862e48 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
+@@ -9,7 +9,18 @@ import net.minecraft.world.level.LevelAccessor;
+ import net.minecraft.world.level.block.state.BlockState;
+ 
+ public abstract class StateTestingPredicate implements BlockPredicate {
++    private static final class ScratchPos {
++        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        boolean inUse;
++    }
++
++    private static final ThreadLocal<ScratchPos> SCRATCH_POS = ThreadLocal.withInitial(ScratchPos::new);
++
+     protected final Vec3i offset;
++    private final boolean zeroOffset;
++    private final int offX;
++    private final int offY;
++    private final int offZ;
+ 
+     protected static <P extends StateTestingPredicate> P1<Mu<P>, Vec3i> stateTestingCodec(final Instance<P> instance) {
+         return instance.group(Vec3i.offsetCodec(16).optionalFieldOf("offset", Vec3i.ZERO).forGetter(c -> c.offset));
+@@ -17,12 +28,64 @@ public abstract class StateTestingPredicate implements BlockPredicate {
+ 
+     protected StateTestingPredicate(final Vec3i offset) {
+         this.offset = offset;
++        this.offX = offset.getX();
++        this.offY = offset.getY();
++        this.offZ = offset.getZ();
++        this.zeroOffset = (this.offX | this.offY | this.offZ) == 0;
+     }
+ 
+     @Override
+     public final boolean test(final LevelAccessor level, final BlockPos origin) {
++        if (this.zeroOffset) {
++            return this.test(level.getBlockState(origin));
++        }
++        final ScratchPos scratch = SCRATCH_POS.get();
++        if (!scratch.inUse) {
++            scratch.inUse = true;
++            try {
++                return this.test(level.getBlockState(scratch.pos.set(
++                    origin.getX() + this.offX,
++                    origin.getY() + this.offY,
++                    origin.getZ() + this.offZ
++                )));
++            } finally {
++                scratch.inUse = false;
++            }
++        }
+         return this.test(level.getBlockState(origin.offset(this.offset)));
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public final boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        return this.test(level.getBlockState(scratch.set(x + this.offX, y + this.offY, z + this.offZ)));
++    }
++
++    @Override
++    public final int goldleaf$testUniformColumn(
++        final BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        if ((this.offX | this.offZ) != 0) {
++            return -1;
++        }
++        final int minTestY = spanLo + this.offY;
++        final int maxTestY = spanHi + this.offY;
++        if (minTestY < boxMinY || maxTestY > boxMaxY) {
++            return -1;
++        }
++        return this.test(uniformState) ? 1 : 0;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     protected abstract boolean test(final BlockState state);
+ }
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/TrueBlockPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/TrueBlockPredicate.java
+index f8919a8060aa56442a446fe38b01307a27b2542e..419387312e0221c38bef800574859e53cbfa885a 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/TrueBlockPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/TrueBlockPredicate.java
+@@ -16,6 +16,30 @@ public class TrueBlockPredicate implements BlockPredicate {
+         return true;
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal scratch evaluation & uniform-column octant test
++    @Override
++    public boolean goldleaf$testAt(
++        final LevelAccessor level,
++        final int x,
++        final int y,
++        final int z,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        return true;
++    }
++
++    @Override
++    public int goldleaf$testUniformColumn(
++        final net.minecraft.world.level.block.state.BlockState uniformState,
++        final int spanLo,
++        final int spanHi,
++        final int boxMinY,
++        final int boxMaxY
++    ) {
++        return 1;
++    }
++    // GoldLeaf end - zero-ThreadLocal scratch evaluation & uniform-column octant test
++
+     @Override
+     public BlockPredicateType<?> type() {
+         return BlockPredicateType.TRUE;
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+index 3d1453a90f743a2ed21c7f4bd10a9099db4d9c28..b8f3434915c12891b1dc6c9f044274341a38d54e 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+@@ -144,6 +144,40 @@ public record NoiseFunction(
+             try (ScopedDensityBuffer shiftZBuffer = context.acquireBuffer(volume)) {
+                 this.shiftZ.sampleVolume(context, shiftZBuffer, volume);
+                 int index = 0;
++                // GoldLeaf start - 2D yScale==0 column-shift deduplication & 2D noise fast-path
++                if (this.yScale == 0.0) {
++                    final int sizeY = volume.sizeY();
++                    for (int z = 0; z < volume.sizeZ(); z++) {
++                        final double baseNoiseZ = volume.blockZ(z) * this.xzScale;
++
++                        for (int x = 0; x < volume.sizeX(); x++) {
++                            final double baseNoiseX = volume.blockX(x) * this.xzScale;
++                            int prevSxBits = 0;
++                            int prevSzBits = 0;
++                            float prevVal = 0.0F;
++                            boolean hasPrev = false;
++
++                            for (int y = 0; y < sizeY; y++) {
++                                final float sx = outputBuffer.get(index);
++                                final float sz = shiftZBuffer.get(index);
++                                final int sxBits = Float.floatToRawIntBits(sx);
++                                final int szBits = Float.floatToRawIntBits(sz);
++                                if (hasPrev && sxBits == prevSxBits && szBits == prevSzBits) {
++                                    outputBuffer.set(index, prevVal);
++                                } else {
++                                    prevSxBits = sxBits;
++                                    prevSzBits = szBits;
++                                    hasPrev = true;
++                                    prevVal = this.noise.get(baseNoiseX + sx, baseNoiseZ + sz);
++                                    outputBuffer.set(index, prevVal);
++                                }
++                                index++;
++                            }
++                        }
++                    }
++                    return;
++                }
++                // GoldLeaf end - 2D yScale==0 column-shift deduplication & 2D noise fast-path
+ 
+                 for (int z = 0; z < volume.sizeZ(); z++) {
+                     double baseNoiseZ = volume.blockZ(z) * this.xzScale;
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+index c904dc092bfdae9d4dc700ba5858c20ca1191a6c..64680523166ac49ccb05b59503249935e869c880 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+@@ -117,11 +117,12 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+     }
+ 
+     private static class PointSplineInput implements SplineFunction.SplineInput {
+-        private final SamplerContext context;
+-        private final int blockX;
+-        private final int blockY;
+-        private final int blockZ;
+-        private final float[] cachedValues;
++        // GoldLeaf start - reusable ThreadLocal PointSplineInput frames (zero per-point alloc)
++        private @Nullable SamplerContext context;
++        private int blockX;
++        private int blockY;
++        private int blockZ;
++        private float[] cachedValues;
+ 
+         private PointSplineInput(final SamplerContext context, final int blockX, final int blockY, final int blockZ, final int coordinateCount) {
+             this.context = context;
+@@ -132,6 +133,26 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+             Arrays.fill(this.cachedValues, Float.NaN);
+         }
+ 
++        private PointSplineInput(final int initialCap) {
++            this.cachedValues = new float[initialCap];
++        }
++
++        private void reset(final SamplerContext context, final int blockX, final int blockY, final int blockZ, final int coordinateCount) {
++            this.context = context;
++            this.blockX = blockX;
++            this.blockY = blockY;
++            this.blockZ = blockZ;
++            if (this.cachedValues.length < coordinateCount) {
++                this.cachedValues = new float[coordinateCount];
++            }
++            Arrays.fill(this.cachedValues, 0, coordinateCount, Float.NaN);
++        }
++
++        private void clear() {
++            this.context = null;
++        }
++        // GoldLeaf end - reusable ThreadLocal PointSplineInput frames
++
+         @Override
+         public float sampleCoordinate(final DensitySampler coordinateSampler, final int coordinateIndex) {
+             float cachedValue = this.cachedValues[coordinateIndex];
+@@ -145,7 +166,15 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+         }
+     }
+ 
++    private static final class PointSplineInputPool {
++        static final int MAX_DEPTH = 4;
++        final PointSplineInput[] frames = new PointSplineInput[MAX_DEPTH];
++        int depth;
++    }
++
+     private static class Sampler implements DensitySampler {
++        private static final ThreadLocal<PointSplineInputPool> POINT_INPUT_POOL =
++            ThreadLocal.withInitial(PointSplineInputPool::new);
+         private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
+         private final int coordinateCount;
+ 
+@@ -171,6 +200,23 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
++            final PointSplineInputPool pool = POINT_INPUT_POOL.get();
++            final int d = pool.depth;
++            if (d < PointSplineInputPool.MAX_DEPTH) {
++                PointSplineInput frame = pool.frames[d];
++                if (frame == null) {
++                    frame = new PointSplineInput(Math.max(4, this.coordinateCount));
++                    pool.frames[d] = frame;
++                }
++                pool.depth = d + 1;
++                frame.reset(context, blockX, blockY, blockZ, this.coordinateCount);
++                try {
++                    return this.sampler.apply(frame);
++                } finally {
++                    frame.clear();
++                    pool.depth = d;
++                }
++            }
+             return this.sampler.apply(new SplineFunction.PointSplineInput(context, blockX, blockY, blockZ, this.coordinateCount));
+         }
+     }
+diff --git a/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java b/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
+index c1bd1fa54bf0d033f0a30b58f192e889289ee728..fea96aff31854ae4f9fa169c2c1b57047a78ac03 100644
+--- a/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
+@@ -65,16 +65,21 @@ public record MultifaceGrowthFeature(
+         } else if (!(this.placeBlock instanceof MultifaceSpreadeableBlock placerBlock)) {
+             return false;
+         } else {
+-            List<Direction> var13 = this.getShuffledDirections(random);
+-            if (this.placeGrowthIfPossible(placerBlock, level, origin, level.getBlockState(origin), random, var13)) {
++            // GoldLeaf start - zero-Stream/ObjectArrayList fixed Direction[6] Fisher-Yates shuffle (bit-exact RNG parity)
++            final Direction[] searchDirs = new Direction[6];
++            final int searchCount = this.fillShuffledDirections(searchDirs, null, random);
++            final BlockPos.MutableBlockPos mutable = origin.mutable();
++            if (this.placeGrowthIfPossibleArray(placerBlock, level, origin, level.getBlockState(origin), random, searchDirs, searchCount, mutable)) {
+                 return true;
+             }
+ 
+-            BlockPos.MutableBlockPos pos = origin.mutable();
++            final BlockPos.MutableBlockPos pos = origin.mutable();
++            final Direction[] placementDirs = new Direction[6];
+ 
+-            for (Direction searchDirection : var13) {
++            for (int si = 0; si < searchCount; si++) {
++                final Direction searchDirection = searchDirs[si];
+                 pos.set(origin);
+-                List<Direction> placementDirections = this.getShuffledDirectionsExcept(random, searchDirection.getOpposite());
++                final int placementCount = this.fillShuffledDirections(placementDirs, searchDirection.getOpposite(), random);
+ 
+                 for (int i = 0; i < this.searchRange; i++) {
+                     pos.setWithOffset(origin, searchDirection);
+@@ -83,16 +88,76 @@ public record MultifaceGrowthFeature(
+                         break;
+                     }
+ 
+-                    if (this.placeGrowthIfPossible(placerBlock, level, pos, state, random, placementDirections)) {
++                    if (this.placeGrowthIfPossibleArray(placerBlock, level, pos, state, random, placementDirs, placementCount, mutable)) {
+                         return true;
+                     }
+                 }
+             }
+ 
+             return false;
++            // GoldLeaf end - zero-Stream/ObjectArrayList fixed Direction[6] Fisher-Yates shuffle
+         }
+     }
+ 
++    private boolean placeGrowthIfPossibleArray(
++        final MultifaceSpreadeableBlock placerBlock,
++        final WorldGenLevel level,
++        final BlockPos pos,
++        final BlockState oldState,
++        final RandomSource random,
++        final Direction[] placementDirections,
++        final int placementCount,
++        final BlockPos.MutableBlockPos mutable
++    ) {
++        for (int i = 0; i < placementCount; i++) {
++            final Direction placementDirection = placementDirections[i];
++            BlockState neighbourState = level.getBlockState(mutable.setWithOffset(pos, placementDirection));
++            if (neighbourState.is(this.canBePlacedOn)) {
++                BlockState newState = placerBlock.getStateForPlacement(oldState, level, pos, placementDirection);
++                if (newState == null) {
++                    return false;
++                }
++
++                level.setBlockAndUpdate(pos, newState);
++                level.getChunk(pos).markPosForPostProcessing(pos);
++                if (random.nextFloat() < this.chanceOfSpreading) {
++                    placerBlock.getSpreader().spreadFromFaceTowardRandomDirection(newState, level, pos, placementDirection, random, true);
++                }
++
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private int fillShuffledDirections(
++        final Direction[] out,
++        final @org.jspecify.annotations.Nullable Direction excludeDirection,
++        final RandomSource random
++    ) {
++        int n = 0;
++        if (this.canPlaceOnCeiling && Direction.UP != excludeDirection) {
++            out[n++] = Direction.UP;
++        }
++        if (this.canPlaceOnFloor && Direction.DOWN != excludeDirection) {
++            out[n++] = Direction.DOWN;
++        }
++        if (this.canPlaceOnWall) {
++            if (Direction.NORTH != excludeDirection) out[n++] = Direction.NORTH;
++            if (Direction.EAST != excludeDirection) out[n++] = Direction.EAST;
++            if (Direction.SOUTH != excludeDirection) out[n++] = Direction.SOUTH;
++            if (Direction.WEST != excludeDirection) out[n++] = Direction.WEST;
++        }
++        for (int i = n; i > 1; i--) {
++            final int swapTo = random.nextInt(i);
++            final Direction tmp = out[swapTo];
++            out[swapTo] = out[i - 1];
++            out[i - 1] = tmp;
++        }
++        return n;
++    }
++
+     public boolean placeGrowthIfPossible(
+         final MultifaceSpreadeableBlock placerBlock,
+         final WorldGenLevel level,
+diff --git a/net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.java b/net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.java
+index 329b637b5b8c3f371c8ac6beb0d6214454d2a26b..01c052dec81ec65334d9c1d138b5f3cbc9fff376 100644
+--- a/net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.java
+@@ -22,6 +22,8 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.ChunkGenerator;
+ import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
++import net.minecraft.world.level.levelgen.feature.stateproviders.DualNoiseProvider;
++import net.minecraft.world.level.levelgen.feature.stateproviders.NoiseProvider;
+ import net.minecraft.world.level.levelgen.placement.CaveSurface;
+ import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+ 
+@@ -37,6 +39,9 @@ public class VegetationPatchFeature implements Feature {
+     protected final float vegetationChance;
+     protected final IntProvider xzRadius;
+     protected final float extraEdgeColumnChance;
++    // GoldLeaf start - reusable replaceable predicate (zero lambda alloc per place())
++    private final Predicate<BlockState> goldleaf$replaceablePredicate;
++    // GoldLeaf end - reusable replaceable predicate (zero lambda alloc per place())
+ 
+     protected static <T extends VegetationPatchFeature> MapCodec<T> makeCodec(
+         final Function10<HolderSet<Block>, Holder<BlockStateProvider>, Holder<PlacedFeature>, CaveSurface, IntProvider, Float, Integer, Float, IntProvider, Float, T> constructor
+@@ -80,6 +85,7 @@ public class VegetationPatchFeature implements Feature {
+         this.vegetationChance = vegetationChance;
+         this.xzRadius = xzRadius;
+         this.extraEdgeColumnChance = extraEdgeColumnChance;
++        this.goldleaf$replaceablePredicate = s -> s.is(this.replaceable);
+     }
+ 
+     @Override
+@@ -91,7 +97,7 @@ public class VegetationPatchFeature implements Feature {
+     public boolean place(final WorldGenLevel level, final ChunkGenerator chunkGenerator, final RandomSource random, final BlockPos origin) {
+         int xRadius = this.xzRadius.sample(random) + 1;
+         int zRadius = this.xzRadius.sample(random) + 1;
+-        Set<BlockPos> surface = this.placeGroundPatch(level, random, origin, s -> s.is(this.replaceable), xRadius, zRadius);
++        Set<BlockPos> surface = this.placeGroundPatch(level, random, origin, this.goldleaf$replaceablePredicate, xRadius, zRadius);
+         this.distributeVegetation(level, chunkGenerator, random, surface);
+         return !surface.isEmpty();
+     }
+@@ -108,6 +114,13 @@ public class VegetationPatchFeature implements Feature {
+         BlockPos.MutableBlockPos belowPos = pos.mutable();
+         Direction inwards = this.surface.getDirection();
+         Direction outwards = inwards.getOpposite();
++        final int inwardStepY = inwards.getStepY();
++        final int outwardStepY = outwards.getStepY();
++        final net.minecraft.server.level.WorldGenRegion wgr =
++            level instanceof net.minecraft.server.level.WorldGenRegion region ? region : null;
++        int cachedCx = Integer.MIN_VALUE;
++        int cachedCz = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.ChunkAccess cachedChunk = null;
+         Set<BlockPos> surface = new HashSet<>();
+ 
+         for (int dx = -xRadius; dx <= xRadius; dx++) {
+@@ -119,25 +132,51 @@ public class VegetationPatchFeature implements Feature {
+                 boolean isCorner = isXEdge && isZEdge;
+                 boolean isEdgeButNotCorner = isEdge && !isCorner;
+                 if (!isCorner && (!isEdgeButNotCorner || this.extraEdgeColumnChance != 0.0F && !(random.nextFloat() > this.extraEdgeColumnChance))) {
+-                    pos.setWithOffset(origin, dx, 0, dz);
++                    final int wx = origin.getX() + dx;
++                    final int wz = origin.getZ() + dz;
++                    pos.set(wx, origin.getY(), wz);
+ 
+-                    for (int offset = 0; level.isStateAtPosition(pos, BlockBehaviour.BlockStateBase::isAir) && offset < this.verticalRange; offset++) {
+-                        pos.move(inwards);
++                    if (wgr != null) {
++                        final int cx = wx >> 4;
++                        final int cz = wz >> 4;
++                        if (cx != cachedCx || cz != cachedCz) {
++                            cachedCx = cx;
++                            cachedCz = cz;
++                            cachedChunk = wgr.hasChunk(cx, cz) ? wgr.getChunk(cx, cz) : null;
++                        }
+                     }
++                    if (cachedChunk != null) {
++                        final int lx = wx & 15;
++                        final int lz = wz & 15;
++                        int y = advanceColumnWhileAir(cachedChunk, lx, lz, pos.getY(), inwardStepY, this.verticalRange, true);
++                        y = advanceColumnWhileAir(cachedChunk, lx, lz, y, outwardStepY, this.verticalRange, false);
++                        pos.setY(y);
++                    } else {
++                        for (int offset = 0; level.isStateAtPosition(pos, BlockBehaviour.BlockStateBase::isAir) && offset < this.verticalRange; offset++) {
++                            pos.move(inwards);
++                        }
+ 
+-                    for (int var24 = 0; level.isStateAtPosition(pos, s -> !s.isAir()) && var24 < this.verticalRange; var24++) {
+-                        pos.move(outwards);
++                        for (int var24 = 0; level.isStateAtPosition(pos, s -> !s.isAir()) && var24 < this.verticalRange; var24++) {
++                            pos.move(outwards);
++                        }
+                     }
+ 
+-                    belowPos.setWithOffset(pos, this.surface.getDirection());
+-                    BlockState belowState = level.getBlockState(belowPos);
+-                    if (level.isEmptyBlock(pos) && belowState.isFaceSturdy(level, belowPos, this.surface.getDirection().getOpposite())) {
+-                        int depth = this.depth.sample(random)
+-                            + (this.extraBottomBlockChance > 0.0F && random.nextFloat() < this.extraBottomBlockChance ? 1 : 0);
+-                        BlockPos groundPos = belowPos.immutable();
+-                        boolean groundPlaced = this.placeGround(level, replaceable, random, belowPos, depth);
+-                        if (groundPlaced) {
+-                            surface.add(groundPos);
++                    belowPos.setWithOffset(pos, inwards);
++                    final BlockState curState = cachedChunk != null
++                        ? getChunkBlockStateFast(cachedChunk, wx & 15, pos.getY(), wz & 15)
++                        : level.getBlockState(pos);
++                    if (curState.isAir()) {
++                        final BlockState belowState = cachedChunk != null
++                            ? getChunkBlockStateFast(cachedChunk, wx & 15, belowPos.getY(), wz & 15)
++                            : level.getBlockState(belowPos);
++                        if (belowState.isFaceSturdy(level, belowPos, outwards)) {
++                            int depth = this.depth.sample(random)
++                                + (this.extraBottomBlockChance > 0.0F && random.nextFloat() < this.extraBottomBlockChance ? 1 : 0);
++                            BlockPos groundPos = belowPos.immutable();
++                            boolean groundPlaced = this.placeGround(level, replaceable, random, belowPos, depth);
++                            if (groundPlaced) {
++                                surface.add(groundPos);
++                            }
+                         }
+                     }
+                 }
+@@ -147,6 +186,106 @@ public class VegetationPatchFeature implements Feature {
+         return surface;
+     }
+ 
++    // GoldLeaf start - octree/section-accelerated vertical air/non-air scan for VegetationPatchFeature (vanilla-exact)
++    private static BlockState getChunkBlockStateFast(
++        final net.minecraft.world.level.chunk.ChunkAccess chunk,
++        final int lx,
++        final int y,
++        final int lz
++    ) {
++        if (y < chunk.getMinY() || y > chunk.getMaxY()) {
++            return net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++        }
++        final int secIdx = chunk.getSectionIndex(y);
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        if (secIdx < 0 || secIdx >= sections.length) {
++            return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++        }
++        final net.minecraft.world.level.chunk.LevelChunkSection sec = sections[secIdx];
++        return (sec == null || sec.hasOnlyAir())
++            ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++            : sec.paper$getBlockStateByIndex(((y & 15) << 8) | (lz << 4) | lx);
++    }
++
++    private static int advanceColumnWhileAir(
++        final net.minecraft.world.level.chunk.ChunkAccess chunk,
++        final int lx,
++        final int lz,
++        final int startY,
++        final int stepY,
++        final int maxSteps,
++        final boolean matchAir
++    ) {
++        int y = startY;
++        int steps = 0;
++        final int minBuildY = chunk.getMinY();
++        final int maxBuildY = chunk.getMaxY();
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        final int colBase = (lz << 4) | lx;
++        while (steps < maxSteps) {
++            if (y < minBuildY || y > maxBuildY) {
++                if (!matchAir) {
++                    break;
++                }
++                if ((y < minBuildY && stepY < 0) || (y > maxBuildY && stepY > 0)) {
++                    return y + (maxSteps - steps) * stepY;
++                }
++                y += stepY;
++                steps++;
++                continue;
++            }
++            final int secIdx = chunk.getSectionIndex(y);
++            final int secBaseY = (y >> 4) << 4;
++            final int remInSec = stepY < 0 ? (y - secBaseY + 1) : (secBaseY + 16 - y);
++            final int runLimit = Math.min(maxSteps - steps, remInSec);
++            final net.minecraft.world.level.chunk.LevelChunkSection sec =
++                (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
++            if (sec == null || sec.hasOnlyAir()) {
++                if (!matchAir) {
++                    break;
++                }
++                y += runLimit * stepY;
++                steps += runLimit;
++                continue;
++            }
++            final BlockState uniform = sec.paper$getUniformStateFast();
++            if (uniform != null) {
++                if (uniform.isAir() != matchAir) {
++                    break;
++                }
++                y += runLimit * stepY;
++                steps += runLimit;
++                continue;
++            }
++            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = sec.paper$getColdBackingDirect();
++            if (backing != null) {
++                final int ly = y - secBaseY;
++                final int octBaseLy = ly & ~3;
++                final int octMinLy = stepY < 0 ? octBaseLy : ly;
++                final int octMaxLy = stepY < 0 ? ly : (octBaseLy + 3);
++                final BlockState octUniform = backing.uniformStateInBox(lx, lx, octMinLy, octMaxLy, lz, lz);
++                if (octUniform != null) {
++                    if (octUniform.isAir() != matchAir) {
++                        break;
++                    }
++                    final int octRun = Math.min(runLimit, octMaxLy - octMinLy + 1);
++                    y += octRun * stepY;
++                    steps += octRun;
++                    continue;
++                }
++                if (backing.getByIndex((ly << 8) | colBase).isAir() != matchAir) {
++                    break;
++                }
++            } else if (sec.paper$getBlockStateByIndex(((y - secBaseY) << 8) | colBase).isAir() != matchAir) {
++                break;
++            }
++            y += stepY;
++            steps++;
++        }
++        return y;
++    }
++    // GoldLeaf end - octree/section-accelerated vertical air/non-air scan for VegetationPatchFeature (vanilla-exact)
++
+     private void distributeVegetation(final WorldGenLevel level, final ChunkGenerator generator, final RandomSource random, final Set<BlockPos> surface) {
+         for (BlockPos surfacePos : surface) {
+             if (this.vegetationChance > 0.0F && random.nextFloat() < this.vegetationChance) {
+@@ -162,8 +301,31 @@ public class VegetationPatchFeature implements Feature {
+     private boolean placeGround(
+         final WorldGenLevel level, final Predicate<BlockState> replaceable, final RandomSource random, final BlockPos.MutableBlockPos belowPos, final int depth
+     ) {
++        final BlockStateProvider provider = this.groundState.value();
++        final NoiseProvider deterministicNp =
++            (provider.getClass() == NoiseProvider.class || provider.getClass() == DualNoiseProvider.class)
++                ? (NoiseProvider) provider
++                : null;
+         for (int i = 0; i < depth; i++) {
+-            BlockState stateToPlace = this.groundState.value().getState(level, random, belowPos);
++            if (deterministicNp != null) {
++                final BlockState belowState = level.getBlockState(belowPos);
++                final boolean isRepl = replaceable.test(belowState);
++                if (!isRepl && !deterministicNp.goldleaf$containsBlock(belowState.getBlock())) {
++                    return i != 0;
++                }
++                final BlockState stateToPlace = deterministicNp.getState(level, random, belowPos);
++                if (!stateToPlace.is(belowState.getBlock())) {
++                    if (!isRepl) {
++                        return i != 0;
++                    }
++                    level.setBlock(belowPos, stateToPlace, Block.UPDATE_CLIENTS);
++                    belowPos.move(this.surface.getDirection());
++                } else {
++                    return true;
++                }
++                continue;
++            }
++            BlockState stateToPlace = provider.getState(level, random, belowPos);
+             BlockState belowState = level.getBlockState(belowPos);
+             if (!stateToPlace.is(belowState.getBlock())) {
+                 if (!replaceable.test(belowState)) {
+diff --git a/net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.java b/net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.java
+index fccf36ebd0ca80570418677eee367895e196b3ba..73c9a64fe7a29b0177950c466a0cae0887047d5f 100644
+--- a/net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.java
++++ b/net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.java
+@@ -31,6 +31,9 @@ public class DualNoiseProvider extends NoiseProvider {
+     private final NormalNoise slowNoiseParameters;
+     private final float slowScale;
+     private final Noise slowNoise;
++    // GoldLeaf start - skip redundant noise evaluations when variety is fixed at 1
++    private final boolean goldleaf$singleVariety;
++    // GoldLeaf end - skip redundant noise evaluations when variety is fixed at 1
+ 
+     public DualNoiseProvider(
+         final InclusiveRange<Integer> variety,
+@@ -46,6 +49,7 @@ public class DualNoiseProvider extends NoiseProvider {
+         this.slowNoiseParameters = slowNoiseParameters;
+         this.slowScale = slowScale;
+         this.slowNoise = slowNoiseParameters.create(new WorldgenRandom(new LegacyRandomSource(seed)));
++        this.goldleaf$singleVariety = variety.minInclusive() == 1 && variety.maxInclusive() == 1;
+     }
+ 
+     @Override
+@@ -55,15 +59,22 @@ public class DualNoiseProvider extends NoiseProvider {
+ 
+     @Override
+     public BlockState getState(final LevelAccessor level, final RandomSource random, final BlockPos pos) {
+-        double varietyNoise = this.getSlowNoiseValue(pos);
+-        int localVariety = (int)Mth.clampedMap(varietyNoise, -1.0, 1.0, this.variety.minInclusive().intValue(), this.variety.maxInclusive() + 1);
+-        List<BlockState> possibleStates = Lists.newArrayListWithCapacity(localVariety);
+-
+-        for (int i = 0; i < localVariety; i++) {
+-            possibleStates.add(this.getRandomState(this.states, this.getSlowNoiseValue(pos.offset(i * 54545, 0, i * 34234))));
++        if (this.goldleaf$singleState != null) {
++            return this.goldleaf$singleState;
+         }
+-
+-        return this.getRandomState(possibleStates, pos, this.scale);
++        if (this.goldleaf$singleVariety) {
++            return this.getRandomState(this.states, this.getSlowNoiseValue(pos));
++        }
++        final double varietyNoise = this.getSlowNoiseValue(pos);
++        final int localVariety = (int)Mth.clampedMap(varietyNoise, -1.0, 1.0, this.variety.minInclusive().intValue(), this.variety.maxInclusive() + 1);
++        final float placementValue = Mth.clamp((1.0F + this.getNoiseValue(pos, this.scale)) / 2.0F, 0.0F, 0.9999F);
++        final int chosenIdx = (int)(placementValue * localVariety);
++        final float chosenSlowNoise = this.slowNoise.get(
++            (pos.getX() + chosenIdx * 54545) * this.slowScale,
++            pos.getY() * this.slowScale,
++            (pos.getZ() + chosenIdx * 34234) * this.slowScale
++        );
++        return this.getRandomState(this.states, chosenSlowNoise);
+     }
+ 
+     protected float getSlowNoiseValue(final BlockPos pos) {
+diff --git a/net/minecraft/world/level/levelgen/feature/stateproviders/NoiseProvider.java b/net/minecraft/world/level/levelgen/feature/stateproviders/NoiseProvider.java
+index 8c326f5c66f440fc9e8a49c2e3eb3659bde55458..3b9e7d95c69f4c395ebd5838edea43839b2c3026 100644
+--- a/net/minecraft/world/level/levelgen/feature/stateproviders/NoiseProvider.java
++++ b/net/minecraft/world/level/levelgen/feature/stateproviders/NoiseProvider.java
+@@ -11,12 +11,17 @@ import net.minecraft.util.ExtraCodecs;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.LevelAccessor;
++import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.levelgen.synth.NormalNoise;
+ 
+ public class NoiseProvider extends NoiseBasedStateProvider {
+     public static final MapCodec<NoiseProvider> CODEC = RecordCodecBuilder.mapCodec(i -> noiseProviderCodec(i).apply(i, NoiseProvider::new));
+     protected final List<BlockState> states;
++    // GoldLeaf start - immutable distinct-block lookup & single-state noise bypass
++    private final Block[] goldleaf$distinctBlocks;
++    protected final @org.jspecify.annotations.Nullable BlockState goldleaf$singleState;
++    // GoldLeaf end - immutable distinct-block lookup & single-state noise bypass
+ 
+     protected static <P extends NoiseProvider> P4<Mu<P>, Long, NormalNoise, Float, List<BlockState>> noiseProviderCodec(final Instance<P> instance) {
+         return noiseCodec(instance).and(ExtraCodecs.nonEmptyList(BlockState.CODEC.listOf()).fieldOf("states").forGetter(p -> p.states));
+@@ -25,6 +30,31 @@ public class NoiseProvider extends NoiseBasedStateProvider {
+     public NoiseProvider(final long seed, final NormalNoise parameters, final float scale, final List<BlockState> states) {
+         super(seed, parameters, scale);
+         this.states = states;
++        final java.util.ArrayList<Block> unique = new java.util.ArrayList<>(states.size());
++        final BlockState first = states.isEmpty() ? null : states.get(0);
++        boolean allIdentical = first != null;
++        for (int i = 0; i < states.size(); i++) {
++            final BlockState st = states.get(i);
++            if (allIdentical && st != first) {
++                allIdentical = false;
++            }
++            final Block b = st.getBlock();
++            if (!unique.contains(b)) {
++                unique.add(b);
++            }
++        }
++        this.goldleaf$distinctBlocks = unique.toArray(Block[]::new);
++        this.goldleaf$singleState = allIdentical ? first : null;
++    }
++
++    public boolean goldleaf$containsBlock(final Block block) {
++        final Block[] arr = this.goldleaf$distinctBlocks;
++        for (int i = 0; i < arr.length; i++) {
++            if (arr[i] == block) {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+     @Override
+@@ -34,6 +64,9 @@ public class NoiseProvider extends NoiseBasedStateProvider {
+ 
+     @Override
+     public BlockState getState(final LevelAccessor level, final RandomSource random, final BlockPos pos) {
++        if (this.goldleaf$singleState != null) {
++            return this.goldleaf$singleState;
++        }
+         return this.getRandomState(this.states, pos, this.scale);
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index 60eee74cbcf58dda89ee2fd687afb7bee047e2c9..33076008468d4637dfe0273b84347617512cf5af 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -280,8 +280,8 @@ public class MaterialSystem {
+                                             nextCeilingStoneY = lookaheadY + 1;
+                                             break;
+                                         }
+-                                        if (lookSection.getStates().data.palette() instanceof net.minecraft.world.level.chunk.SingleValuePalette<BlockState> single
+-                                            && this.isStone(single.valueFor(0))) {
++                                        final BlockState lookUniform = lookSection.paper$getUniformStateFast();
++                                        if (lookUniform != null && this.isStone(lookUniform)) {
+                                             lookaheadY = (nextLookIdx + minSection) << 4;
+                                             continue;
+                                         }
+diff --git a/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java b/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+index fe68d13f80bf9358e30939ea257a0bbe84dc42df..f5ee421f767719d666f78fc415d7b7752ba6ccd5 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+@@ -42,8 +42,9 @@ public record VerticalGradientCondition(Identifier randomName, VerticalAnchor tr
+                 }
+ 
+                 double probability = Mth.map(blockY, trueAtAndBelow, falseAtAndAbove, 1.0, 0.0);
+-                RandomSource random = randomFactory.at(this.context.blockX(), blockY, this.context.blockZ());
+-                return random.nextFloat() < probability;
++                // GoldLeaf start - zero-alloc single positional float query
++                return randomFactory.goldleaf$nextFloatAt(this.context.blockX(), blockY, this.context.blockZ()) < probability;
++                // GoldLeaf end - zero-alloc single positional float query
+             }
+         };
+     }
+diff --git a/net/minecraft/world/level/levelgen/placement/BiomeFilter.java b/net/minecraft/world/level/levelgen/placement/BiomeFilter.java
+index e33c492a3e83d8addb19c421efd90b9e506b84b6..b03d228853788213a60327cead07172b5cc7432b 100644
+--- a/net/minecraft/world/level/levelgen/placement/BiomeFilter.java
++++ b/net/minecraft/world/level/levelgen/placement/BiomeFilter.java
+@@ -33,6 +33,23 @@ public class BiomeFilter implements PlacementFilter {
+         // GoldLeaf end - universal BiomeFilter fast-skip & uniform-section lookup
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        if (context.goldleaf$allBiomesHaveFeature(x, z)
++            || this.shouldPlace(context, random, sink.goldleaf$scratchPos().set(x, y, z))) {
++            sink.goldleaf$emitOut(x, y, z);
++        }
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<BiomeFilter> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/BlockPredicateFilter.java b/net/minecraft/world/level/levelgen/placement/BlockPredicateFilter.java
+index 5e01da7993c2b6706a3584c9075db837cf0bb945..c40e0871f02041dbec657b2759ef58c33c08c6ce 100644
+--- a/net/minecraft/world/level/levelgen/placement/BlockPredicateFilter.java
++++ b/net/minecraft/world/level/levelgen/placement/BlockPredicateFilter.java
+@@ -20,6 +20,22 @@ public record BlockPredicateFilter(BlockPredicate predicate) implements Placemen
+         return this.predicate.test(context.getLevel(), origin);
+     }
+ 
++    // GoldLeaf start - zero-ThreadLocal primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        if (this.predicate.goldleaf$testAt(context.getLevel(), x, y, z, sink.goldleaf$scratchPos())) {
++            sink.goldleaf$emitOut(x, y, z);
++        }
++    }
++    // GoldLeaf end - zero-ThreadLocal primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<BlockPredicateFilter> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/CountOnEveryLayerPlacement.java b/net/minecraft/world/level/levelgen/placement/CountOnEveryLayerPlacement.java
+index f33f3d1be03f50d90298b008a68f494fdc7bde78..0633a068dd300f389bb6b7d2b3b6257ab708b5a4 100644
+--- a/net/minecraft/world/level/levelgen/placement/CountOnEveryLayerPlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/CountOnEveryLayerPlacement.java
+@@ -48,17 +48,58 @@ public record CountOnEveryLayerPlacement(IntProvider count) implements Placement
+         } while (foundAny);
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        int layer = 0;
++
++        boolean foundAny;
++        do {
++            foundAny = false;
++
++            for (int i = 0; i < this.count.sample(random); i++) {
++                final int nx = random.nextInt(16) + x;
++                final int nz = random.nextInt(16) + z;
++                final int startY = context.getHeight(Heightmap.Types.MOTION_BLOCKING, nx, nz);
++                final int ny = findOnGroundYPosition(context, nx, startY, nz, layer);
++                if (ny != Integer.MAX_VALUE) {
++                    sink.goldleaf$emitOut(nx, ny, nz);
++                    foundAny = true;
++                }
++            }
++
++            layer++;
++        } while (foundAny);
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<CountOnEveryLayerPlacement> codec() {
+         return CODEC;
+     }
+ 
+-    private static int findOnGroundYPosition(final PlacementContext context, final int xStart, final int yStart, final int zStart, final int layerToPlaceOn) {
++    // GoldLeaf start - octree/section-accelerated vertical column scan via ColdSectionBackingSpi (vanilla-exact)
++    public static int findOnGroundYPosition(final PlacementContext context, final int xStart, final int yStart, final int zStart, final int layerToPlaceOn) {
++        final int minY = context.getMinY();
++        if (yStart <= minY) {
++            return Integer.MAX_VALUE;
++        }
++        final net.minecraft.world.level.chunk.ChunkAccess chunk = context.goldleaf$getRegionChunk(xStart, zStart);
++        if (chunk != null && chunk.getMinY() == minY) {
++            return findOnGroundYPositionInChunk(chunk, xStart & 15, yStart, zStart & 15, layerToPlaceOn);
++        }
+         BlockPos.MutableBlockPos currentPos = new BlockPos.MutableBlockPos(xStart, yStart, zStart);
+         int currentLayer = 0;
+         BlockState currentBlock = context.getBlockState(currentPos);
+ 
+-        for (int y = yStart; y >= context.getMinY() + 1; y--) {
++        for (int y = yStart; y >= minY + 1; y--) {
+             currentPos.setY(y - 1);
+             BlockState belowBlock = context.getBlockState(currentPos);
+             if (!isEmpty(belowBlock) && isEmpty(currentBlock) && !belowBlock.is(Blocks.BEDROCK)) {
+@@ -75,6 +116,113 @@ public record CountOnEveryLayerPlacement(IntProvider count) implements Placement
+         return Integer.MAX_VALUE;
+     }
+ 
++    public static int findOnGroundYPositionInChunk(
++        final net.minecraft.world.level.chunk.ChunkAccess chunk,
++        final int lx,
++        final int yStart,
++        final int lz,
++        final int layerToPlaceOn
++    ) {
++        final int minY = chunk.getMinY();
++        if (yStart <= minY) {
++            return Integer.MAX_VALUE;
++        }
++        final int maxY = chunk.getMaxY();
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        final int colBase = (lz << 4) | lx;
++
++        boolean currentEmpty;
++        if (yStart > maxY) {
++            currentEmpty = true;
++        } else {
++            final int startSecIdx = chunk.getSectionIndex(yStart);
++            final net.minecraft.world.level.chunk.LevelChunkSection startSec =
++                (startSecIdx >= 0 && startSecIdx < sections.length) ? sections[startSecIdx] : null;
++            currentEmpty = startSec == null || startSec.hasOnlyAir()
++                || isEmpty(startSec.paper$getBlockStateByIndex(((yStart & 15) << 8) | colBase));
++        }
++
++        int currentLayer = 0;
++        int by = yStart - 1;
++        if (by > maxY) {
++            currentEmpty = true;
++            by = maxY;
++        }
++        while (by >= minY) {
++            final int secIdx = chunk.getSectionIndex(by);
++            final int secBaseY = (by >> 4) << 4;
++            final int secBottomBy = Math.max(secBaseY, minY);
++            final net.minecraft.world.level.chunk.LevelChunkSection sec =
++                (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
++            if (sec == null || sec.hasOnlyAir()) {
++                currentEmpty = true;
++                by = secBottomBy - 1;
++                continue;
++            }
++            final BlockState uniform = sec.paper$getUniformStateFast();
++            if (uniform != null) {
++                final boolean uEmpty = isEmpty(uniform);
++                if (!uEmpty && currentEmpty && !uniform.is(Blocks.BEDROCK)) {
++                    if (currentLayer == layerToPlaceOn) {
++                        return by + 1;
++                    }
++                    currentLayer++;
++                }
++                currentEmpty = uEmpty;
++                by = secBottomBy - 1;
++                continue;
++            }
++            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = sec.paper$getColdBackingDirect();
++            int ly = by - secBaseY;
++            final int minLy = secBottomBy - secBaseY;
++            if (backing != null) {
++                while (ly >= minLy) {
++                    final int octBottomLy = Math.max((ly & ~3), minLy);
++                    final BlockState octUniform = backing.uniformStateInBox(lx, lx, octBottomLy, ly, lz, lz);
++                    if (octUniform != null) {
++                        final boolean oEmpty = isEmpty(octUniform);
++                        if (!oEmpty && currentEmpty && !octUniform.is(Blocks.BEDROCK)) {
++                            if (currentLayer == layerToPlaceOn) {
++                                return secBaseY + ly + 1;
++                            }
++                            currentLayer++;
++                        }
++                        currentEmpty = oEmpty;
++                        ly = octBottomLy - 1;
++                        continue;
++                    }
++                    for (int yInOct = ly; yInOct >= octBottomLy; yInOct--) {
++                        final BlockState belowBlock = backing.getByIndex((yInOct << 8) | colBase);
++                        final boolean belowEmpty = isEmpty(belowBlock);
++                        if (!belowEmpty && currentEmpty && !belowBlock.is(Blocks.BEDROCK)) {
++                            if (currentLayer == layerToPlaceOn) {
++                                return secBaseY + yInOct + 1;
++                            }
++                            currentLayer++;
++                        }
++                        currentEmpty = belowEmpty;
++                    }
++                    ly = octBottomLy - 1;
++                }
++            } else {
++                for (; ly >= minLy; ly--) {
++                    final BlockState belowBlock = sec.paper$getBlockStateByIndex((ly << 8) | colBase);
++                    final boolean belowEmpty = isEmpty(belowBlock);
++                    if (!belowEmpty && currentEmpty && !belowBlock.is(Blocks.BEDROCK)) {
++                        if (currentLayer == layerToPlaceOn) {
++                            return secBaseY + ly + 1;
++                        }
++                        currentLayer++;
++                    }
++                    currentEmpty = belowEmpty;
++                }
++            }
++            by = secBottomBy - 1;
++        }
++        return Integer.MAX_VALUE;
++    }
++    // GoldLeaf end - octree/section-accelerated vertical column scan via ColdSectionBackingSpi (vanilla-exact)
++
+     private static boolean isEmpty(final BlockState blockState) {
+         return blockState.isAir() || blockState.is(Blocks.WATER) || blockState.is(Blocks.LAVA);
+     }
+diff --git a/net/minecraft/world/level/levelgen/placement/EnvironmentScanPlacement.java b/net/minecraft/world/level/levelgen/placement/EnvironmentScanPlacement.java
+index bd36690e661b60455a6a18cba4b79454bc708344..ed8f43c47b97284ad072dbe3124955f35a6d5e0d 100644
+--- a/net/minecraft/world/level/levelgen/placement/EnvironmentScanPlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/EnvironmentScanPlacement.java
+@@ -36,32 +36,128 @@ public record EnvironmentScanPlacement(Direction directionOfSearch, BlockPredica
+ 
+     @Override
+     public void modify(final PlacementContext context, final RandomSource random, final BlockPos origin, final Consumer<BlockPos> output) {
+-        BlockPos.MutableBlockPos pos = origin.mutable();
+-        WorldGenLevel level = context.getLevel();
+-        if (this.allowedSearchCondition.test(level, pos)) {
+-            for (int i = 0; i < this.maxSteps; i++) {
+-                if (this.targetCondition.test(level, pos)) {
+-                    output.accept(pos);
+-                    return;
+-                }
++        final BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
++        final int foundY = this.goldleaf$scanVertical(context, origin.getX(), origin.getY(), origin.getZ(), scratch);
++        if (foundY != Integer.MIN_VALUE) {
++            output.accept(scratch.set(origin.getX(), foundY, origin.getZ()));
++        }
++    }
+ 
+-                pos.move(this.directionOfSearch);
+-                if (level.isOutsideBuildHeight(pos.getY())) {
+-                    return;
+-                }
++    // GoldLeaf start - zero-boxing octant/section-accelerated vertical environment scan (vanilla-exact)
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        final int foundY = this.goldleaf$scanVertical(context, x, y, z, sink.goldleaf$scratchPos());
++        if (foundY != Integer.MIN_VALUE) {
++            sink.goldleaf$emitOut(x, foundY, z);
++        }
++    }
++
++    public int goldleaf$scanVertical(
++        final PlacementContext context,
++        final int wx,
++        final int originY,
++        final int wz,
++        final BlockPos.MutableBlockPos scratch
++    ) {
++        final WorldGenLevel level = context.getLevel();
++        if (!this.allowedSearchCondition.goldleaf$testAt(level, wx, originY, wz, scratch)) {
++            return Integer.MIN_VALUE;
++        }
++        final int step = this.directionOfSearch.getStepY();
++        final net.minecraft.world.level.chunk.ChunkAccess chunk = context.goldleaf$getRegionChunk(wx, wz);
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk != null ? chunk.getSections() : null;
++        final int minY = level.getMinY();
++        final int maxY = level.getMaxY();
++        final int lx = wx & 15;
++        final int lz = wz & 15;
+ 
+-                if (!this.allowedSearchCondition.test(level, pos)) {
+-                    break;
++        int y = originY;
++        int i = 0;
++        while (i < this.maxSteps) {
++            if (sections != null && y >= minY && y <= maxY) {
++                final int secIdx = chunk.getSectionIndex(y);
++                if (secIdx >= 0 && secIdx < sections.length) {
++                    final int secBaseY = (y >> 4) << 4;
++                    final net.minecraft.world.level.chunk.LevelChunkSection sec = sections[secIdx];
++                    net.minecraft.world.level.block.state.BlockState uniform = null;
++                    int boxMinY = secBaseY;
++                    int boxMaxY = secBaseY + 15;
++                    if (sec != null) {
++                        uniform = sec.paper$getUniformStateFast();
++                        if (uniform == null) {
++                            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<net.minecraft.world.level.block.state.BlockState> backing =
++                                sec.paper$getColdBackingDirect();
++                            if (backing != null) {
++                                final int octLy = (y - secBaseY) & ~3;
++                                uniform = backing.uniformStateInBox(lx, lx, octLy, octLy + 3, lz, lz);
++                                boxMinY = secBaseY + octLy;
++                                boxMaxY = boxMinY + 3;
++                            }
++                        }
++                    }
++                    if (uniform != null) {
++                        final int clampedMinY = Math.max(boxMinY, minY);
++                        final int clampedMaxY = Math.min(boxMaxY, maxY);
++                        final int rem = this.maxSteps - i;
++                        int maxK = (step > 0) ? Math.min(rem, clampedMaxY - y) : Math.min(rem, y - clampedMinY);
++                        if (maxK >= 1) {
++                            int spanLo = (step > 0) ? y : (y - maxK);
++                            int spanHi = (step > 0) ? (y + maxK) : y;
++                            int tRes = this.targetCondition.goldleaf$testUniformColumn(uniform, spanLo, spanHi, boxMinY, boxMaxY);
++                            int aRes = (tRes == 0)
++                                ? this.allowedSearchCondition.goldleaf$testUniformColumn(uniform, spanLo, spanHi, boxMinY, boxMaxY)
++                                : -1;
++                            if ((tRes < 0 || (tRes == 0 && aRes < 0)) && maxK >= 2) {
++                                maxK--;
++                                spanLo = (step > 0) ? y : (y - maxK);
++                                spanHi = (step > 0) ? (y + maxK) : y;
++                                tRes = this.targetCondition.goldleaf$testUniformColumn(uniform, spanLo, spanHi, boxMinY, boxMaxY);
++                                aRes = (tRes == 0)
++                                    ? this.allowedSearchCondition.goldleaf$testUniformColumn(uniform, spanLo, spanHi, boxMinY, boxMaxY)
++                                    : -1;
++                            }
++                            if (tRes == 1) {
++                                return y;
++                            }
++                            if (tRes == 0 && aRes == 1) {
++                                y += maxK * step;
++                                i += maxK;
++                                continue;
++                            }
++                            if (tRes == 0 && aRes == 0) {
++                                return Integer.MIN_VALUE;
++                            }
++                        }
++                    }
+                 }
+             }
+ 
+-            if (this.targetCondition.test(level, pos)) {
+-                output.accept(pos);
++            if (this.targetCondition.goldleaf$testAt(level, wx, y, wz, scratch)) {
++                return y;
+             }
++            y += step;
++            if (level.isOutsideBuildHeight(y)) {
++                return Integer.MIN_VALUE;
++            }
++            if (!this.allowedSearchCondition.goldleaf$testAt(level, wx, y, wz, scratch)) {
++                break;
++            }
++            i++;
++        }
+ 
+-            return;
++        if (this.targetCondition.goldleaf$testAt(level, wx, y, wz, scratch)) {
++            return y;
+         }
++        return Integer.MIN_VALUE;
+     }
++    // GoldLeaf end - zero-boxing octant/section-accelerated vertical environment scan (vanilla-exact)
+ 
+     @Override
+     public MapCodec<EnvironmentScanPlacement> codec() {
+diff --git a/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java b/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+index dd208339adea2867decfe2b9499d3333bea03516..4c44625d882f374bc90cdf9273c54501ff200422 100644
+--- a/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
++++ b/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+@@ -1,8 +1,5 @@
+ package net.minecraft.world.level.levelgen.placement;
+ 
+-import it.unimi.dsi.fastutil.ints.IntArrayList;
+-import it.unimi.dsi.fastutil.ints.IntList;
+-import java.util.ArrayList;
+ import java.util.BitSet;
+ import java.util.List;
+ import java.util.Optional;
+@@ -19,16 +16,25 @@ import org.jspecify.annotations.Nullable;
+ public class FeaturePlacer {
+     private final WorldGenLevel level;
+     private final ChunkGenerator generator;
+-    private final List<BlockPos> positions = new ArrayList<>();
+-    private final IntList modifierIndices = new IntArrayList();
+-    private final List<BlockPos> modifiedPositions = new ArrayList<>();
+-    private final java.util.function.Consumer<BlockPos> goldleaf$addModified = this.modifiedPositions::add;
+-    // GoldLeaf start - 3x3 region cache & all-biomes feature mask for BiomeFilter fast-path
++    // GoldLeaf start - lazily allocated zero-boxing primitive coordinate stacks, reusable context & 3x3 region cache
++    private @Nullable PlacementContext goldleaf$reusableContext;
++    private BlockPos.@Nullable MutableBlockPos goldleaf$scratchPos;
++    private java.util.function.@Nullable Consumer<BlockPos> goldleaf$bridgeConsumer;
++    private int @Nullable [] goldleaf$stackX;
++    private int @Nullable [] goldleaf$stackY;
++    private int @Nullable [] goldleaf$stackZ;
++    private int @Nullable [] goldleaf$stackMod;
++    private int goldleaf$stackSize;
++    private int @Nullable [] goldleaf$outX;
++    private int @Nullable [] goldleaf$outY;
++    private int @Nullable [] goldleaf$outZ;
++    private int goldleaf$outCount;
++    private boolean goldleaf$inPlace;
+     private final ChunkAccess @Nullable [] goldleaf$regionChunks;
+     private final int goldleaf$regionMinX;
+     private final int goldleaf$regionMinZ;
+     private @Nullable BitSet goldleaf$allBiomesFeatureMask;
+-    // GoldLeaf end - 3x3 region cache & all-biomes feature mask for BiomeFilter fast-path
++    // GoldLeaf end - lazily allocated zero-boxing primitive coordinate stacks, reusable context & 3x3 region cache
+ 
+     public FeaturePlacer(final WorldGenLevel level, final ChunkGenerator generator) {
+         this(level, generator, null, 0, 0);
+@@ -48,6 +54,103 @@ public class FeaturePlacer {
+         this.goldleaf$regionMinZ = regionMinZ;
+     }
+ 
++    public void goldleaf$emitOut(final int x, final int y, final int z) {
++        final int idx = this.goldleaf$outCount;
++        int[] ox = this.goldleaf$outX;
++        if (ox == null || idx >= ox.length) {
++            this.goldleaf$growOut(idx + 1);
++            ox = this.goldleaf$outX;
++        }
++        ox[idx] = x;
++        this.goldleaf$outY[idx] = y;
++        this.goldleaf$outZ[idx] = z;
++        this.goldleaf$outCount = idx + 1;
++    }
++
++    public void goldleaf$emitOutRepeated(final int x, final int y, final int z, final int count) {
++        if (count <= 0) {
++            return;
++        }
++        final int start = this.goldleaf$outCount;
++        final int end = start + count;
++        int[] ox = this.goldleaf$outX;
++        if (ox == null || end > ox.length) {
++            this.goldleaf$growOut(end);
++            ox = this.goldleaf$outX;
++        }
++        final int[] oy = this.goldleaf$outY;
++        final int[] oz = this.goldleaf$outZ;
++        for (int i = start; i < end; i++) {
++            ox[i] = x;
++            oy[i] = y;
++            oz[i] = z;
++        }
++        this.goldleaf$outCount = end;
++    }
++
++    public BlockPos.MutableBlockPos goldleaf$scratchPos() {
++        BlockPos.MutableBlockPos scratch = this.goldleaf$scratchPos;
++        if (scratch == null) {
++            scratch = new BlockPos.MutableBlockPos();
++            this.goldleaf$scratchPos = scratch;
++        }
++        return scratch;
++    }
++
++    java.util.function.Consumer<BlockPos> goldleaf$primitiveBridgeConsumer() {
++        java.util.function.Consumer<BlockPos> c = this.goldleaf$bridgeConsumer;
++        if (c == null) {
++            c = pos -> this.goldleaf$emitOut(pos.getX(), pos.getY(), pos.getZ());
++            this.goldleaf$bridgeConsumer = c;
++        }
++        return c;
++    }
++
++    private void goldleaf$growOut(final int minCapacity) {
++        if (this.goldleaf$outX == null) {
++            int cap = 8;
++            while (cap < minCapacity) {
++                cap <<= 1;
++            }
++            this.goldleaf$outX = new int[cap];
++            this.goldleaf$outY = new int[cap];
++            this.goldleaf$outZ = new int[cap];
++            return;
++        }
++        int newCap = this.goldleaf$outX.length << 1;
++        while (newCap < minCapacity) {
++            newCap <<= 1;
++        }
++        this.goldleaf$outX = java.util.Arrays.copyOf(this.goldleaf$outX, newCap);
++        this.goldleaf$outY = java.util.Arrays.copyOf(this.goldleaf$outY, newCap);
++        this.goldleaf$outZ = java.util.Arrays.copyOf(this.goldleaf$outZ, newCap);
++    }
++
++    private void goldleaf$ensureStackCapacity(final int minCapacity) {
++        if (this.goldleaf$stackX == null) {
++            int cap = 16;
++            while (cap < minCapacity) {
++                cap <<= 1;
++            }
++            this.goldleaf$stackX = new int[cap];
++            this.goldleaf$stackY = new int[cap];
++            this.goldleaf$stackZ = new int[cap];
++            this.goldleaf$stackMod = new int[cap];
++            return;
++        }
++        if (minCapacity <= this.goldleaf$stackX.length) {
++            return;
++        }
++        int newCap = this.goldleaf$stackX.length << 1;
++        while (newCap < minCapacity) {
++            newCap <<= 1;
++        }
++        this.goldleaf$stackX = java.util.Arrays.copyOf(this.goldleaf$stackX, newCap);
++        this.goldleaf$stackY = java.util.Arrays.copyOf(this.goldleaf$stackY, newCap);
++        this.goldleaf$stackZ = java.util.Arrays.copyOf(this.goldleaf$stackZ, newCap);
++        this.goldleaf$stackMod = java.util.Arrays.copyOf(this.goldleaf$stackMod, newCap);
++    }
++
+     public ChunkAccess @Nullable [] goldleaf$regionChunks() {
+         return this.goldleaf$regionChunks;
+     }
+@@ -92,51 +195,112 @@ public class FeaturePlacer {
+         final boolean biomeCheck,
+         final boolean allBiomesHaveFeature
+     ) {
+-        Optional<PlacedFeature> topFeature = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
+-        PlacementContext context = new PlacementContext(
+-            this.level,
+-            this.generator,
+-            topFeature,
+-            biomeCheck && allBiomesHaveFeature,
+-            this.goldleaf$regionChunks,
+-            this.goldleaf$regionMinX,
+-            this.goldleaf$regionMinZ
+-        );
+-        Feature feature = placedFeature.feature().value();
+-        List<PlacementModifier> placement = placedFeature.placement();
+-        if (placement.isEmpty()) {
++        if (this.goldleaf$inPlace) {
++            return new FeaturePlacer(
++                this.level,
++                this.generator,
++                this.goldleaf$regionChunks,
++                this.goldleaf$regionMinX,
++                this.goldleaf$regionMinZ
++            ).place(placedFeature, random, origin, biomeCheck, allBiomesHaveFeature);
++        }
++        final Optional<PlacedFeature> topFeature = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
++        final Feature feature = placedFeature.feature().value();
++        final List<PlacementModifier> placement = placedFeature.placement();
++        final int placementSize = placement.size();
++        if (placementSize == 0) {
+             if (SharedConstants.DEBUG_FEATURE_COUNT) {
+                 FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
+             }
+ 
+             return feature.place(this.level, this.generator, random, origin);
++        }
++        this.goldleaf$inPlace = true;
++        PlacementContext context = this.goldleaf$reusableContext;
++        if (context == null) {
++            context = new PlacementContext(
++                this.level,
++                this.generator,
++                topFeature,
++                biomeCheck && allBiomesHaveFeature,
++                this.goldleaf$regionChunks,
++                this.goldleaf$regionMinX,
++                this.goldleaf$regionMinZ
++            );
++            this.goldleaf$reusableContext = context;
+         } else {
++            context.goldleaf$resetForFeature(topFeature, biomeCheck && allBiomesHaveFeature);
++        }
++        try {
+             boolean placedAny = false;
+-            this.positions.add(origin);
+-            this.modifierIndices.add(0);
+-
+-            for (; !this.positions.isEmpty(); this.modifiedPositions.clear()) {
+-                BlockPos pos = this.positions.removeLast();
+-                int modifierIndex = this.modifierIndices.removeInt(this.modifierIndices.size() - 1);
+-                PlacementModifier modifier = placement.get(modifierIndex);
+-                modifier.modify(context, random, pos, this.goldleaf$addModified);
+-                int nextModifierIndex = modifierIndex + 1;
+-                if (nextModifierIndex < placement.size()) {
+-                    for (int i = this.modifiedPositions.size() - 1; i >= 0; i--) {
+-                        this.positions.add(this.modifiedPositions.get(i));
+-                        this.modifierIndices.add(nextModifierIndex);
++            int curX = origin.getX();
++            int curY = origin.getY();
++            int curZ = origin.getZ();
++            int modifierIndex = 0;
++
++            while (true) {
++                this.goldleaf$outCount = 0;
++                placement.get(modifierIndex).goldleaf$modifyPrimitive(context, random, curX, curY, curZ, this);
++                final int outCount = this.goldleaf$outCount;
++                final int nextModifierIndex = modifierIndex + 1;
++                if (nextModifierIndex < placementSize) {
++                    if (outCount == 1) {
++                        curX = this.goldleaf$outX[0];
++                        curY = this.goldleaf$outY[0];
++                        curZ = this.goldleaf$outZ[0];
++                        modifierIndex = nextModifierIndex;
++                        continue;
++                    } else if (outCount > 1) {
++                        this.goldleaf$ensureStackCapacity(this.goldleaf$stackSize + outCount - 1);
++                        final int[] sx = this.goldleaf$stackX;
++                        final int[] sy = this.goldleaf$stackY;
++                        final int[] sz = this.goldleaf$stackZ;
++                        final int[] sm = this.goldleaf$stackMod;
++                        final int[] ox = this.goldleaf$outX;
++                        final int[] oy = this.goldleaf$outY;
++                        final int[] oz = this.goldleaf$outZ;
++                        int ss = this.goldleaf$stackSize;
++                        for (int i = outCount - 1; i >= 1; i--) {
++                            sx[ss] = ox[i];
++                            sy[ss] = oy[i];
++                            sz[ss] = oz[i];
++                            sm[ss] = nextModifierIndex;
++                            ss++;
++                        }
++                        this.goldleaf$stackSize = ss;
++                        curX = ox[0];
++                        curY = oy[0];
++                        curZ = oz[0];
++                        modifierIndex = nextModifierIndex;
++                        continue;
+                     }
+-                } else {
+-                    for (BlockPos nextPos : this.modifiedPositions) {
+-                        placedAny |= feature.place(this.level, this.generator, random, nextPos);
++                } else if (outCount > 0) {
++                    final int[] ox = this.goldleaf$outX;
++                    final int[] oy = this.goldleaf$outY;
++                    final int[] oz = this.goldleaf$outZ;
++                    for (int i = 0; i < outCount; i++) {
++                        placedAny |= feature.place(this.level, this.generator, random, new BlockPos(ox[i], oy[i], oz[i]));
+                         if (SharedConstants.DEBUG_FEATURE_COUNT) {
+                             FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
+                         }
+                     }
+                 }
++
++                if (this.goldleaf$stackSize == 0) {
++                    break;
++                }
++                final int top = --this.goldleaf$stackSize;
++                curX = this.goldleaf$stackX[top];
++                curY = this.goldleaf$stackY[top];
++                curZ = this.goldleaf$stackZ[top];
++                modifierIndex = this.goldleaf$stackMod[top];
+             }
+ 
+             return placedAny;
++        } finally {
++            this.goldleaf$stackSize = 0;
++            this.goldleaf$outCount = 0;
++            this.goldleaf$inPlace = false;
+         }
+     }
+ }
+diff --git a/net/minecraft/world/level/levelgen/placement/HeightRangePlacement.java b/net/minecraft/world/level/levelgen/placement/HeightRangePlacement.java
+index 9d0154994967f4a3033afc6e265d373f73fe6f01..ddc5018cbf1da505f680d95f0f4188552329f418 100644
+--- a/net/minecraft/world/level/levelgen/placement/HeightRangePlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/HeightRangePlacement.java
+@@ -32,6 +32,20 @@ public record HeightRangePlacement(HeightProvider height) implements PlacementMo
+         output.accept(origin.atY(this.height.sample(random, context)));
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        sink.goldleaf$emitOut(x, this.height.sample(random, context), z);
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<HeightRangePlacement> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/HeightmapPlacement.java b/net/minecraft/world/level/levelgen/placement/HeightmapPlacement.java
+index 85f53889f7d26e1aebc8c8809542408a3cbdea7d..a74f59624bceb3e573cb7cada18e575633915c60 100644
+--- a/net/minecraft/world/level/levelgen/placement/HeightmapPlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/HeightmapPlacement.java
+@@ -26,6 +26,23 @@ public record HeightmapPlacement(Heightmap.Types heightmap) implements Placement
+         }
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        final int height = context.getHeight(this.heightmap, x, z);
++        if (height > context.getMinY()) {
++            sink.goldleaf$emitOut(x, height, z);
++        }
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<HeightmapPlacement> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/InSquarePlacement.java b/net/minecraft/world/level/levelgen/placement/InSquarePlacement.java
+index 5f1ebb58c07fa8e25cf6b3999f858946852f1a38..64bba7db75bfe2db11b73f992ecf96bf4986f616 100644
+--- a/net/minecraft/world/level/levelgen/placement/InSquarePlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/InSquarePlacement.java
+@@ -20,6 +20,20 @@ public class InSquarePlacement implements PlacementModifier {
+         output.accept(new BlockPos(x, origin.getY(), z));
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        sink.goldleaf$emitOut(random.nextInt(16) + x, y, random.nextInt(16) + z);
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<InSquarePlacement> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/OffsetPlacement.java b/net/minecraft/world/level/levelgen/placement/OffsetPlacement.java
+index 309285d690dceab49dcd85a10b3597729e895a1a..83c3867a49f56e818361dacaea150f362d0fef2b 100644
+--- a/net/minecraft/world/level/levelgen/placement/OffsetPlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/OffsetPlacement.java
+@@ -54,6 +54,20 @@ public record OffsetPlacement(IntProvider x, IntProvider y, IntProvider z) imple
+         output.accept(origin.offset(this.x.sample(random), this.y.sample(random), this.z.sample(random)));
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    public void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        sink.goldleaf$emitOut(x + this.x.sample(random), y + this.y.sample(random), z + this.z.sample(random));
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     public MapCodec<OffsetPlacement> codec() {
+         return CODEC;
+diff --git a/net/minecraft/world/level/levelgen/placement/PlacedFeature.java b/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
+index e5f7dc20be4c438236de9d46a5afd3ea37de3356..669685f424004e126620a1ba49b05be019cd265e 100644
+--- a/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
++++ b/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
+@@ -27,6 +27,15 @@ public record PlacedFeature(Holder<Feature> feature, List<PlacementModifier> pla
+         .listOf();
+ 
+     public boolean place(final WorldGenLevel level, final ChunkGenerator generator, final RandomSource random, final BlockPos origin) {
++        // GoldLeaf start - skip FeaturePlacer allocation when placement list is empty
++        if (this.placement.isEmpty()) {
++            final Feature feature = this.feature.value();
++            if (net.minecraft.SharedConstants.DEBUG_FEATURE_COUNT) {
++                net.minecraft.world.level.levelgen.feature.FeatureCountTracker.featurePlaced(level.getLevel(), feature, java.util.Optional.empty());
++            }
++            return feature.place(level, generator, random, origin);
++        }
++        // GoldLeaf end - skip FeaturePlacer allocation when placement list is empty
+         FeaturePlacer placer = new FeaturePlacer(level, generator);
+         return placer.place(this, random, origin);
+     }
+diff --git a/net/minecraft/world/level/levelgen/placement/PlacementContext.java b/net/minecraft/world/level/levelgen/placement/PlacementContext.java
+index 27d58bfdedf59d042ffcd2eaffc3e977b0a532b2..362082ae6c75d8d58ed480ebe77959468a351b36 100644
+--- a/net/minecraft/world/level/levelgen/placement/PlacementContext.java
++++ b/net/minecraft/world/level/levelgen/placement/PlacementContext.java
+@@ -18,15 +18,15 @@ import org.jspecify.annotations.Nullable;
+ public class PlacementContext extends WorldGenerationContext {
+     private final WorldGenLevel level;
+     private final ChunkGenerator generator;
+-    private final Optional<PlacedFeature> topFeature;
+-    // GoldLeaf start - 3x3 region biome fast-path for BiomeFilter
+-    private final boolean goldleaf$allBiomesHaveFeature;
++    private Optional<PlacedFeature> topFeature;
++    // GoldLeaf start - 3x3 region biome fast-path & reusable context for FeaturePlacer
++    private boolean goldleaf$allBiomesHaveFeature;
+     private final ChunkAccess @Nullable [] goldleaf$regionChunks;
+     private final int goldleaf$regionMinX;
+     private final int goldleaf$regionMinZ;
+     private @Nullable Holder<Biome> goldleaf$lastBiome;
+     private boolean goldleaf$lastBiomeHasFeature;
+-    // GoldLeaf end - 3x3 region biome fast-path for BiomeFilter
++    // GoldLeaf end - 3x3 region biome fast-path & reusable context for FeaturePlacer
+ 
+     public PlacementContext(final WorldGenLevel level, final ChunkGenerator generator, final Optional<PlacedFeature> topFeature) {
+         this(level, generator, topFeature, false, null, 0, 0);
+@@ -51,13 +51,37 @@ public class PlacementContext extends WorldGenerationContext {
+         this.goldleaf$regionMinZ = regionMinZ;
+     }
+ 
+-    // GoldLeaf start - mathematically exact BiomeFilter fast-paths within 3x3 region
++    // GoldLeaf start - mathematically exact BiomeFilter & column-scan fast-paths within 3x3 region
++    void goldleaf$resetForFeature(final Optional<PlacedFeature> topFeature, final boolean allBiomesHaveFeature) {
++        this.topFeature = topFeature;
++        this.goldleaf$allBiomesHaveFeature = allBiomesHaveFeature;
++        this.goldleaf$lastBiome = null;
++        this.goldleaf$lastBiomeHasFeature = false;
++    }
++
++    public @Nullable ChunkAccess goldleaf$getRegionChunk(final int wx, final int wz) {
++        final ChunkAccess[] chunks = this.goldleaf$regionChunks;
++        if (chunks == null) {
++            return null;
++        }
++        final int rx = wx - this.goldleaf$regionMinX;
++        final int rz = wz - this.goldleaf$regionMinZ;
++        if ((rx | rz) < 0 || rx >= 48 || rz >= 48) {
++            return null;
++        }
++        return chunks[(rz >> 4) * 3 + (rx >> 4)];
++    }
++
+     public boolean goldleaf$allBiomesHaveFeature(final BlockPos pos) {
++        return this.goldleaf$allBiomesHaveFeature(pos.getX(), pos.getZ());
++    }
++
++    public boolean goldleaf$allBiomesHaveFeature(final int x, final int z) {
+         if (!this.goldleaf$allBiomesHaveFeature || this.goldleaf$regionChunks == null) {
+             return false;
+         }
+-        final int rx = pos.getX() - this.goldleaf$regionMinX;
+-        final int rz = pos.getZ() - this.goldleaf$regionMinZ;
++        final int rx = x - this.goldleaf$regionMinX;
++        final int rz = z - this.goldleaf$regionMinZ;
+         return rx >= 2 && rx <= 45 && rz >= 2 && rz <= 45;
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/placement/PlacementFilter.java b/net/minecraft/world/level/levelgen/placement/PlacementFilter.java
+index 2fef5a630063f2a917810c5bb3d645154c1cd239..b2899faa1a0758a03d1aebc86a67be4df01799f7 100644
+--- a/net/minecraft/world/level/levelgen/placement/PlacementFilter.java
++++ b/net/minecraft/world/level/levelgen/placement/PlacementFilter.java
+@@ -13,6 +13,22 @@ public interface PlacementFilter extends PlacementModifier {
+         }
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    default void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        if (this.shouldPlace(context, random, sink.goldleaf$scratchPos().set(x, y, z))) {
++            sink.goldleaf$emitOut(x, y, z);
++        }
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     boolean shouldPlace(PlacementContext context, RandomSource random, BlockPos origin);
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/placement/PlacementModifier.java b/net/minecraft/world/level/levelgen/placement/PlacementModifier.java
+index 1beaeddd9efda76cf1013d7e02826a314301cfd4..cb318241e3f11474fedcbb82321012828879183c 100644
+--- a/net/minecraft/world/level/levelgen/placement/PlacementModifier.java
++++ b/net/minecraft/world/level/levelgen/placement/PlacementModifier.java
+@@ -13,5 +13,18 @@ public interface PlacementModifier {
+ 
+     void modify(PlacementContext context, RandomSource random, BlockPos origin, Consumer<BlockPos> output);
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    default void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        this.modify(context, random, new BlockPos(x, y, z), sink.goldleaf$primitiveBridgeConsumer());
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     MapCodec<? extends PlacementModifier> codec();
+ }
+diff --git a/net/minecraft/world/level/levelgen/placement/RepeatingPlacement.java b/net/minecraft/world/level/levelgen/placement/RepeatingPlacement.java
+index 314f565af5d63f3b5a62656bbb77007606df1901..f58e28ccf830300f9cf097f7eebdb4123ddec8c3 100644
+--- a/net/minecraft/world/level/levelgen/placement/RepeatingPlacement.java
++++ b/net/minecraft/world/level/levelgen/placement/RepeatingPlacement.java
+@@ -17,6 +17,23 @@ public interface RepeatingPlacement extends PlacementModifier {
+         }
+     }
+ 
++    // GoldLeaf start - zero-boxing primitive coordinate pipeline for FeaturePlacer
++    @Override
++    default void goldleaf$modifyPrimitive(
++        final PlacementContext context,
++        final RandomSource random,
++        final int x,
++        final int y,
++        final int z,
++        final FeaturePlacer sink
++    ) {
++        final int count = this.count(random, sink.goldleaf$scratchPos().set(x, y, z));
++        if (count > 0) {
++            sink.goldleaf$emitOutRepeated(x, y, z, count);
++        }
++    }
++    // GoldLeaf end - zero-boxing primitive coordinate pipeline for FeaturePlacer
++
+     @Override
+     MapCodec<? extends RepeatingPlacement> codec();
+ }
+diff --git a/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+index 8278a9d3800e6a1a9b0322a507a13c91cc6c7b13..64b1c8a5d80635f9234642998a198995bd30eb42 100644
+--- a/net/minecraft/world/level/levelgen/synth/NoiseStack.java
++++ b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+@@ -121,55 +121,117 @@ public class NoiseStack implements Noise {
+     protected record Layer(Noise noise, double frequency, float amplitude) {
+     }
+ 
++    // GoldLeaf start - flat monomorphic Perlin/SmearedPerlin arrays eliminating Layer indirection & invokeinterface
+     private static class Perlin extends NoiseStack {
++        private final PerlinNoise[] perlinNoises;
++        private final double[] frequencies;
++        private final float[] amplitudes;
++
+         private Perlin(final NoiseStack.Layer[] layers) {
+             super(layers);
++            final int n = layers.length;
++            this.perlinNoises = new PerlinNoise[n];
++            this.frequencies = new double[n];
++            this.amplitudes = new float[n];
++            for (int i = 0; i < n; i++) {
++                this.perlinNoises[i] = (PerlinNoise) layers[i].noise;
++                this.frequencies[i] = layers[i].frequency;
++                this.amplitudes[i] = layers[i].amplitude;
++            }
+         }
+ 
+         @Override
+         public float get(final double x, final double y, final double z) {
+             float value = 0.0F;
+-
+-            for (NoiseStack.Layer layer : this.layers) {
+-                double frequency = layer.frequency;
+-                value += layer.amplitude * layer.noise.get(x * frequency, y * frequency, z * frequency);
++            final PerlinNoise[] noises = this.perlinNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                value += amps[i] * noises[i].get(x * frequency, y * frequency, z * frequency);
+             }
++            return value;
++        }
+ 
++        @Override
++        public float get(final double x, final double y) {
++            float value = 0.0F;
++            final PerlinNoise[] noises = this.perlinNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                value += amps[i] * noises[i].get(x * frequency, y * frequency);
++            }
+             return value;
+         }
+ 
+         @Override
+         public void addToVolume(final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude) {
+-            for (NoiseStack.Layer layer : this.layers) {
+-                double frequency = layer.frequency;
+-                layer.noise.addToVolume(buffer, volume, xzScale * frequency, yScale * frequency, amplitude * layer.amplitude);
++            final PerlinNoise[] noises = this.perlinNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                noises[i].addToVolume(buffer, volume, xzScale * frequency, yScale * frequency, amplitude * amps[i]);
+             }
+         }
+     }
+ 
+     private static class SmearedPerlin extends NoiseStack {
++        private final SmearedPerlinNoise[] smearedNoises;
++        private final double[] frequencies;
++        private final float[] amplitudes;
++
+         private SmearedPerlin(final NoiseStack.Layer[] layers) {
+             super(layers);
++            final int n = layers.length;
++            this.smearedNoises = new SmearedPerlinNoise[n];
++            this.frequencies = new double[n];
++            this.amplitudes = new float[n];
++            for (int i = 0; i < n; i++) {
++                this.smearedNoises[i] = (SmearedPerlinNoise) layers[i].noise;
++                this.frequencies[i] = layers[i].frequency;
++                this.amplitudes[i] = layers[i].amplitude;
++            }
+         }
+ 
+         @Override
+         public float get(final double x, final double y, final double z) {
+             float value = 0.0F;
+-
+-            for (NoiseStack.Layer layer : this.layers) {
+-                double frequency = layer.frequency;
+-                value += layer.amplitude * layer.noise.get(x * frequency, y * frequency, z * frequency);
++            final SmearedPerlinNoise[] noises = this.smearedNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                value += amps[i] * noises[i].get(x * frequency, y * frequency, z * frequency);
+             }
++            return value;
++        }
+ 
++        @Override
++        public float get(final double x, final double y) {
++            float value = 0.0F;
++            final SmearedPerlinNoise[] noises = this.smearedNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                value += amps[i] * noises[i].get(x * frequency, y * frequency);
++            }
+             return value;
+         }
+ 
+         @Override
+         public void addToVolume(final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude) {
+-            for (NoiseStack.Layer layer : this.layers) {
+-                double frequency = layer.frequency;
+-                layer.noise.addToVolume(buffer, volume, xzScale * frequency, yScale * frequency, amplitude * layer.amplitude);
++            final SmearedPerlinNoise[] noises = this.smearedNoises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            for (int i = 0; i < noises.length; i++) {
++                final double frequency = freqs[i];
++                noises[i].addToVolume(buffer, volume, xzScale * frequency, yScale * frequency, amplitude * amps[i]);
+             }
+         }
+     }
++    // GoldLeaf end - flat monomorphic Perlin/SmearedPerlin arrays eliminating Layer indirection & invokeinterface
+ }
+diff --git a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+index d685b05cdc9b071493cec434cc547500261017d0..2d9db971d37d05ae7ac6c4762c995f406a6fce74 100644
+--- a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+@@ -21,6 +21,12 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+ 
+     // Paper start - optimise chunk generation
+     protected final char[] pAdj = new char[PERM_SIZE];
++    // GoldLeaf start - precomputed y==0.0 terms for 2D Perlin fast-path
++    private final int goldleaf$floorY0;
++    private final float goldleaf$relY0;
++    private final float goldleaf$relY0Minus1;
++    private final float goldleaf$alphaY0;
++    // GoldLeaf end - precomputed y==0.0 terms for 2D Perlin fast-path
+ 
+     @Override
+     public final char[] moonrise$getPAdj() {
+@@ -40,6 +46,12 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+             this.pAdj[i] = (char)(this.p(i) | (this.p(i + 1) << PERM_SHIFT));
+         }
+         // Paper end - optimise chunk generation
++        // GoldLeaf start - precomputed y==0.0 terms for 2D Perlin fast-path
++        this.goldleaf$floorY0 = Mth.floor(this.offsetY);
++        this.goldleaf$relY0 = (float)(this.offsetY - this.goldleaf$floorY0);
++        this.goldleaf$relY0Minus1 = this.goldleaf$relY0 - 1.0F;
++        this.goldleaf$alphaY0 = Mth.smoothstep(this.goldleaf$relY0);
++        // GoldLeaf end - precomputed y==0.0 terms for 2D Perlin fast-path
+     }
+ 
+     @Override
+@@ -48,8 +60,46 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+     }
+ 
+     @Override
+-    public float get(final double x, final double y) {
+-        return this.get(wrap(x), 0.0, wrap(y));
++    public float get(final double _x, final double _z) {
++        // GoldLeaf start - single-wrap 2D Perlin fast-path with precomputed y==0.0 smoothstep
++        final double x = wrap(_x) + this.offsetX;
++        final double z = wrap(_z) + this.offsetZ;
++        final int floorX = Mth.floor(x);
++        final int floorZ = Mth.floor(z);
++        final float relativeX = (float)(x - floorX);
++        final float relativeZ = (float)(z - floorZ);
++        final char[] p = this.pAdj;
++        final int y = this.goldleaf$floorY0;
++        final float ry = this.goldleaf$relY0;
++        final float ry1 = this.goldleaf$relY0Minus1;
++
++        final int x0 = (int)p[floorX & PERM_MASK];
++        final int x1 = x0 >>> PERM_SHIFT;
++
++        final int xy00 = (int)p[(x0 + y) & PERM_MASK];
++        final int xy01 = xy00 >>> PERM_SHIFT;
++
++        final int z000 = (int)p[(xy00 + floorZ) & PERM_MASK];
++        final int z001 = (int)p[(xy01 + floorZ) & PERM_MASK];
++
++        final float d000 = NoiseGradients.dot(z000 & 15, relativeX, ry, relativeZ);
++        final float d001 = NoiseGradients.dot((z000 >>> PERM_SHIFT) & 15, relativeX, ry, relativeZ - 1.0F);
++        final float d010 = NoiseGradients.dot(z001 & 15, relativeX, ry1, relativeZ);
++        final float d011 = NoiseGradients.dot((z001 >>> PERM_SHIFT) & 15, relativeX, ry1, relativeZ - 1.0F);
++
++        final int xy10 = (int)p[(x1 + y) & PERM_MASK];
++        final int xy11 = xy10 >>> PERM_SHIFT;
++
++        final int z100 = (int)p[(xy10 + floorZ) & PERM_MASK];
++        final int z101 = (int)p[(xy11 + floorZ) & PERM_MASK];
++
++        final float d100 = NoiseGradients.dot(z100 & 15, relativeX - 1.0F, ry, relativeZ);
++        final float d101 = NoiseGradients.dot((z100 >>> PERM_SHIFT) & 15, relativeX - 1.0F, ry, relativeZ - 1.0F);
++        final float d110 = NoiseGradients.dot(z101 & 15, relativeX - 1.0F, ry1, relativeZ);
++        final float d111 = NoiseGradients.dot((z101 >>> PERM_SHIFT) & 15, relativeX - 1.0F, ry1, relativeZ - 1.0F);
++
++        return Mth.lerp3(Mth.smoothstep(relativeX), this.goldleaf$alphaY0, Mth.smoothstep(relativeZ), d000, d100, d010, d110, d001, d101, d011, d111);
++        // GoldLeaf end - single-wrap 2D Perlin fast-path with precomputed y==0.0 smoothstep
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+index 88c84faaa2dcbc14e7331c3dcb954f1730ab1070..d6217613c4944f4a1c696cf12f1438b335783195 100644
+--- a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+@@ -39,6 +39,11 @@ public class SmearedPerlinNoise extends PerlinNoise {
+         return range(this.fudgeYScale);
+     }
+ 
++    @Override
++    public float get(final double x, final double y) {
++        return this.get(wrap(x), 0.0, wrap(y));
++    }
++
+     @Override
+     public float get(final double _x, final double _y, final double _z) {
+         double x = wrap(_x) + this.offsetX;

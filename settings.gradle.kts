@@ -15,6 +15,9 @@ rootProject.name = "folia"
 include("folia-api")
 include("folia-server")
 include("folia-checkstyle")
+include("storage-daemon")
+include("bluemap-lca-addon")
+include("goldleaf-replay")
 
 gradle.lifecycle.beforeProject {
     val mcVersion = providers.gradleProperty("mcVersion").get().trim()

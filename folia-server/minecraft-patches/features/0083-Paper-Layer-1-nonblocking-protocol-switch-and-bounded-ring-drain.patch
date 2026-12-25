@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LeafCraftDev <dev@leafcraft.dev>
+Date: Tue, 22 Dec 2026 16:45:00 -0600
+Subject: [PATCH] Paper: Layer 1 non-blocking protocol switch and bounded EventLoop ring drain
+
+Route off-event-loop setupInboundProtocol/setupOutboundProtocol pipeline
+switches through ConnectionPacketRing task barriers instead of blocking
+Folia GlobalRegion/region tick threads via future.syncUninterruptibly(),
+and cap per-turn EventLoop packet ring draining to 256 items with tail
+re-enqueue so busy connections cannot starve sibling logins or reads.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -377,16 +377,34 @@
+         }
+     }
+ 
+-    private static void syncAfterConfigurationChange(final ChannelFuture future) {
+-        try {
+-            future.syncUninterruptibly();
+-        } catch (Exception e) {
+-            if (e instanceof ClosedChannelException) {
+-                LOGGER.info("Connection closed during protocol change");
+-            } else {
+-                throw e;
+-            }
++    private static final int EVENT_LOOP_DRAIN_BUDGET = 256; // Paper - bound per-turn EventLoop drain to prevent sibling channel/login starvation
++
++    private void paper$applyProtocolConfig(final Object configMessage) {
++        if (this.channel != null
++            && this.channel.eventLoop().inEventLoop()
++            && (this.paper$flushingOwnerThread == Thread.currentThread() || this.packetRing.isEmpty())) {
++            this.paper$writeProtocolConfigOnEventLoop(configMessage);
++            return;
+         }
++        this.scheduleNettyTask(() -> this.paper$writeProtocolConfigOnEventLoop(configMessage));
++    }
++
++    private void paper$writeProtocolConfigOnEventLoop(final Object configMessage) {
++        if (!this.isConnected()) {
++            return;
++        }
++        final ChannelFuture future = this.channel.writeAndFlush(configMessage);
++        future.addListener((ChannelFutureListener) f -> {
++            if (!f.isSuccess()) {
++                final Throwable cause = f.cause();
++                if (cause instanceof ClosedChannelException) {
++                    LOGGER.info("Connection closed during protocol change");
++                } else if (cause != null) {
++                    LOGGER.error("Protocol configuration change failed for {}", this.getLoggableAddress(true), cause);
++                    this.disconnect(Component.translatable("disconnect.genericReason", "Internal Exception: " + cause.getMessage()));
++                }
++            }
++        });
+     }
+ 
+     public <T extends PacketListener> void setupInboundProtocol(final ProtocolInfo<T> protocol, final T packetListener) {
+@@ -404,7 +422,7 @@
+             configMessage = configMessage.andThen(ctx -> ctx.pipeline().addAfter(HandlerNames.DECODER, HandlerNames.BUNDLER, newBundler));
+         }
+ 
+-        syncAfterConfigurationChange(this.channel.writeAndFlush(configMessage));
++        this.paper$applyProtocolConfig(configMessage);
+     }
+ 
+     public void setupOutboundProtocol(final ProtocolInfo<?> protocol) {
+@@ -420,7 +438,7 @@
+         }
+ 
+         boolean isLoginProtocol = protocol.id() == ConnectionProtocol.LOGIN;
+-        syncAfterConfigurationChange(this.channel.writeAndFlush(configMessage.andThen(ctx -> this.sendLoginDisconnect = isLoginProtocol)));
++        this.paper$applyProtocolConfig(configMessage.andThen(ctx -> this.sendLoginDisconnect = isLoginProtocol));
+     }
+ 
+     public void setListenerForServerboundHandshake(final PacketListener packetListener) {
+@@ -722,7 +740,10 @@
+             }
+             return true;
+         }
+-        return this.paper$drainRingOnEventLoop();
++        if (this.paper$drainRingOnEventLoop(EVENT_LOOP_DRAIN_BUDGET) && this.isConnected()) {
++            this.paper$scheduleRingDrain();
++        }
++        return true;
+         // Folia end - region threading - connection fixes
+     }
+ 
+@@ -745,44 +766,34 @@
+     }
+ 
+     private void paper$runEventLoopDrain() {
+-        for (;;) {
+-            this.paper$drainScheduled.set(false);
+-            if (!this.isConnected()) {
+-                this.clearPacketQueue();
+-                return;
+-            }
+-            if (!this.paper$drainRingOnEventLoop()) {
+-                return;
+-            }
+-            if (!this.canWritePackets()) {
+-                return;
+-            }
+-            if (!this.paper$drainScheduled.compareAndSet(false, true)) {
+-                return;
+-            }
++        this.paper$drainScheduled.set(false);
++        if (!this.isConnected()) {
++            this.clearPacketQueue();
++            return;
++        }
++        if (this.paper$drainRingOnEventLoop(EVENT_LOOP_DRAIN_BUDGET) && this.isConnected()) {
++            this.paper$scheduleRingDrain();
+         }
+     }
+ 
+-    private boolean paper$drainRingOnEventLoop() {
+-        while (this.canWritePackets()) {
+-            if (!this.isConnected()) {
+-                return true;
+-            }
+-            final boolean set = false == this.flushingQueue.get() && false == this.flushingQueue.compareAndExchange(false, true);
+-            if (!set) {
+-                return false;
+-            }
+-            this.paper$flushingOwnerThread = Thread.currentThread();
+-            try {
+-                this.packetRing.drainReady(this.paper$ringConsumer);
+-                this.paper$flushPendingBatch();
+-            } finally {
+-                this.paper$pendingBatchFlush = false;
+-                this.paper$flushingOwnerThread = null;
+-                this.flushingQueue.set(false);
+-            }
++    private boolean paper$drainRingOnEventLoop(final int maxItems) {
++        if (!this.canWritePackets() || !this.isConnected()) {
++            return false;
+         }
+-        return true;
++        final boolean set = false == this.flushingQueue.get() && false == this.flushingQueue.compareAndExchange(false, true);
++        if (!set) {
++            return false;
++        }
++        this.paper$flushingOwnerThread = Thread.currentThread();
++        try {
++            this.packetRing.drainReady(this.paper$ringConsumer, maxItems);
++            this.paper$flushPendingBatch();
++        } finally {
++            this.paper$pendingBatchFlush = false;
++            this.paper$flushingOwnerThread = null;
++            this.flushingQueue.set(false);
++        }
++        return this.canWritePackets();
+     }
+ 
+     private void paper$dispatchRingPacket(

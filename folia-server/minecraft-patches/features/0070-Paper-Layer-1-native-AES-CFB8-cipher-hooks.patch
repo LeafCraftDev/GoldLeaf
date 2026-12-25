@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:48 -0600
+Subject: [PATCH] Paper-Layer-1: native AES-CFB8 cipher hooks
+
+
+diff --git a/net/minecraft/network/CipherEncoder.java b/net/minecraft/network/CipherEncoder.java
+index fae764ffd6858c920cafd2fba4444793b4a83536..c235a2ce121e0fef9d5553110252fe35fd5f5ae3 100644
+--- a/net/minecraft/network/CipherEncoder.java
++++ b/net/minecraft/network/CipherEncoder.java
+@@ -15,7 +15,9 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
+     // Paper start - Use Velocity cipher
+     @Override
+     protected void encode(final ChannelHandlerContext ctx, final ByteBuf msg, final java.util.List<Object> out) throws Exception {
+-        final ByteBuf compatible = com.velocitypowered.natives.util.MoreByteBufUtils.ensureCompatible(ctx.alloc(), this.cipher, msg);
++        final ByteBuf compatible = isSharedOrReadOnly(msg)
++            ? copyToPreferred(ctx, msg)
++            : com.velocitypowered.natives.util.MoreByteBufUtils.ensureCompatible(ctx.alloc(), this.cipher, msg);
+         try {
+             this.cipher.process(compatible);
+             out.add(compatible);
+@@ -26,6 +28,34 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
+         // Paper end - Use Velocity cipher
+     }
+ 
++    private static boolean isSharedOrReadOnly(final ByteBuf buf) {
++        ByteBuf current = buf;
++        while (current != null) {
++            if (current.refCnt() > 1 || current.isReadOnly()) {
++                return true;
++            }
++            current = current.unwrap();
++        }
++        return false;
++    }
++
++    private ByteBuf copyToPreferred(final ChannelHandlerContext ctx, final ByteBuf msg) {
++        final ByteBuf copy = com.velocitypowered.natives.util.MoreByteBufUtils.preferredBuffer(ctx.alloc(), this.cipher, msg.readableBytes());
++        try {
++            copy.writeBytes(msg);
++            return copy;
++        } catch (final Throwable t) {
++            copy.release();
++            throw t;
++        }
++    }
++
++    public long paper$nativeEncryptContextAddress() {
++        return this.cipher instanceof io.papermc.paper.spi.NativeCipherSpi.BatchEncryptCapable capable
++            ? capable.nativeEncryptContextAddress()
++            : 0L;
++    }
++
+     // Paper start - Use Velocity cipher
+     @Override
+     public void handlerRemoved(final ChannelHandlerContext ctx) {
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 3b3509d7a907652a855ba2cc4a5ee2c3ae09507a..d9f1890a24aa2f531f9f4b518540755130c4cc60 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -1050,8 +1050,21 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     public void setEncryptionKey(final javax.crypto.SecretKey key) throws net.minecraft.util.CryptException {
+         if (!this.encrypted) {
+             try {
+-                final com.velocitypowered.natives.encryption.VelocityCipher decryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forDecryption(key);
+-                final com.velocitypowered.natives.encryption.VelocityCipher encryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forEncryption(key);
++                final io.papermc.paper.spi.NativeCipherSpi nativeSpi = io.papermc.paper.spi.NativeCipherSpi.Holder.get();
++                com.velocitypowered.natives.encryption.VelocityCipher decryptionCipher =
++                    nativeSpi != null ? nativeSpi.tryCreateDecryptionCipher(key) : null;
++                com.velocitypowered.natives.encryption.VelocityCipher encryptionCipher =
++                    nativeSpi != null ? nativeSpi.tryCreateEncryptionCipher(key) : null;
++                if (decryptionCipher == null || encryptionCipher == null) {
++                    if (decryptionCipher != null) {
++                        decryptionCipher.close();
++                    }
++                    if (encryptionCipher != null) {
++                        encryptionCipher.close();
++                    }
++                    decryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forDecryption(key);
++                    encryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forEncryption(key);
++                }
+ 
+                 this.encrypted = true;
+                 this.channel.pipeline().addBefore(HandlerNames.SPLITTER, HandlerNames.DECRYPT, new CipherDecoder(decryptionCipher));

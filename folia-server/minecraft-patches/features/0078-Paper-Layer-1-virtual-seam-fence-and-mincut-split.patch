@@ -1,0 +1,749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:20:00 -0600
+Subject: [PATCH] Paper-Layer-1: virtual seam fence and load-weighted min-cut split
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 858927a0e..9ebeadef7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -718,7 +718,8 @@ public final class RegionizedPlayerChunkLoader {
+             PlatformHooks.get().onChunkUnWatch(this.world, new ChunkPos(chunkX, chunkZ), this.player);
+             // Note: Check PlayerChunkSender#dropChunk for other logic
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+-            if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++            if ((io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++                    || io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(this.world))
+                 && !TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
+                 io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+                     this.world,
+@@ -1373,7 +1374,10 @@ public final class RegionizedPlayerChunkLoader {
+                             continue;
+                         }
+                     }
+-                    if ((simOnlyAdmission || io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null) && chunk != null) {
++                    if ((simOnlyAdmission
++                            || io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++                            || io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(this.world))
++                        && chunk != null) {
+                         // Cross-seam halo chunk in an adjacent fenced Folia region: dequeue so sendQueue
+                         // never head-of-line stalls and dispatch post-process + send to the chunk's region thread (F-001).
+                         this.sendQueue.dequeueLong();
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 88965578c..34b3d8ff3 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1953,26 +1953,43 @@ public final class CollisionUtil {
+                 final boolean ownedChunkWithBuffer = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ, 4);
+                 boolean allowHaloCollisionRead = ownedChunkWithBuffer;
+                 if (!ownedChunkWithBuffer) {
+-                    // GoldLeaf start - do not synthesize invisible collision walls 4 chunks before a fenced shard seam (ADR-034 / ADR-036)
++                    // GoldLeaf start - do not synthesize invisible collision walls 4 chunks before a fenced shard or local virtual seam (ADR-034 / ADR-036 / ADR-061)
+                     final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+                         io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-                    if (shardFence != null
++                    final boolean hasVirtualSeams = world instanceof net.minecraft.server.level.ServerLevel slCheck
++                        && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(slCheck);
++                    if ((shardFence != null || hasVirtualSeams)
+                         && world instanceof net.minecraft.server.level.ServerLevel serverLevel
+                         && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+-                        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+-                        final int regionShift = rawShift >= 31 ? 4 : rawShift;
+                         final boolean ownedSelf = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ);
+-                        final boolean remoteSelf = shardFence.isRemoteLeasedSection(serverLevel, currChunkX >> regionShift, currChunkZ >> regionShift);
+-                        final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
+-                            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+-                        final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
+-                        final boolean currentInRemoteHalo = regionCenter != null
+-                            && shardFence.isRemoteLeasedSection(serverLevel, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift);
+-                        if (ownedSelf || remoteSelf || currentInRemoteHalo) {
++                        if (ownedSelf) {
+                             allowHaloCollisionRead = true;
++                        } else {
++                            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                            final int currSx = currChunkX >> regionShift;
++                            final int currSz = currChunkZ >> regionShift;
++                            final boolean localSeamSelf = hasVirtualSeams
++                                && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, currSx, currSz);
++                            if (localSeamSelf) {
++                                allowHaloCollisionRead = true;
++                            } else if (shardFence != null) {
++                                final boolean remoteSelf = shardFence.isRemoteLeasedSection(serverLevel, currSx, currSz);
++                                if (remoteSelf) {
++                                    allowHaloCollisionRead = true;
++                                } else {
++                                    final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++                                        io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++                                    final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
++                                    if (regionCenter != null
++                                        && shardFence.isRemoteLeasedSection(serverLevel, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift)) {
++                                        allowHaloCollisionRead = true;
++                                    }
++                                }
++                            }
+                         }
+                     }
+-                    // GoldLeaf end - do not synthesize invisible collision walls 4 chunks before a fenced shard seam
++                    // GoldLeaf end - do not synthesize invisible collision walls 4 chunks before a fenced shard or local virtual seam
+                 }
+                 if (!allowHaloCollisionRead) {
+                     if (checkOnly) {
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 5abfc8a71..91f9d3be0 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -334,9 +334,11 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             final int createRadius = this.emptySectionCreateRadius;
+             final int searchRadius = createRadius + this.regionSectionMergeRadius;
+             final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            final io.papermc.paper.threadedregions.spi.VirtualSeamSpi.Provider virtualSeam =
++                io.papermc.paper.threadedregions.spi.VirtualSeamSpi.get();
+             final io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi.Provider contextualSplitPolicy =
+                 io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi.get();
+-            final long contextualNowNanos = contextualSplitPolicy != null ? System.nanoTime() : 0L;
++            final long contextualNowNanos = (contextualSplitPolicy != null || virtualSeam != null) ? System.nanoTime() : 0L;
+             double maxCollectedMspt = 0.0D;
+             long primarySourceRegionId = -1L;
+             if (nearbyRegions != null) {
+@@ -362,14 +364,43 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
+                         continue;
+                     }
++                    if (virtualSeam != null && virtualSeam.isVirtualSeamEdge(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
++                        continue;
++                    }
+                     final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+                     ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
+                     if (neighbourSection != null) {
+                         final ThreadedRegion<R, S> neighbourRegion = neighbourSection.getRegionPlain();
++                        // GoldLeaf start - Pass 1 bridge-weld virtual seam fencing (goldleaf-ADR-061, REQ-GL-SCHED-009)
++                        if (virtualSeam != null
++                            && neighbourRegion != null
++                            && nearbyRegions != null
++                            && !nearbyRegions.contains(neighbourRegion)
++                            && primarySourceRegionId >= 0L) {
++                            final double nrMspt = extractRollingMspt5s(neighbourRegion);
++                            final int seamFlux = contextualSplitPolicy != null
++                                ? contextualSplitPolicy.querySeamFluxScore(this.world, sectionX, sectionZ, neighbourX, neighbourZ)
++                                : 0;
++                            if (virtualSeam.shouldFenceBridgeMerge(
++                                this.world,
++                                primarySourceRegionId,
++                                maxCollectedMspt,
++                                neighbourRegion.id,
++                                nrMspt,
++                                seamFlux,
++                                contextualNowNanos
++                            )) {
++                                virtualSeam.installVirtualSeamEdge(
++                                    this.world, sectionX, sectionZ, neighbourX, neighbourZ, contextualNowNanos
++                                );
++                                continue;
++                            }
++                        }
++                        // GoldLeaf end - Pass 1 bridge-weld virtual seam fencing
+                         if (nearbyRegions == null) {
+                             nearbyRegions = new ReferenceOpenHashSet<>(((searchRadius * 2 + 1) * (searchRadius * 2 + 1)) >> 1);
+                         }
+-                        if (nearbyRegions.add(neighbourRegion) && contextualSplitPolicy != null && neighbourRegion != null) {
++                        if (nearbyRegions.add(neighbourRegion) && (contextualSplitPolicy != null || virtualSeam != null) && neighbourRegion != null) {
+                             final double nrMspt = extractRollingMspt5s(neighbourRegion);
+                             if (primarySourceRegionId < 0L || nrMspt > maxCollectedMspt) {
+                                 maxCollectedMspt = nrMspt;
+@@ -397,6 +428,9 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
+                         continue;
+                     }
++                    if (virtualSeam != null && virtualSeam.isVirtualSeamEdge(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
++                        continue;
++                    }
+                     final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+                     final ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
+                     if (neighbourSection == null) {
+@@ -422,6 +456,30 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                         )) {
+                             continue;
+                         }
++                    } else if (virtualSeam != null
++                        && !neighbourSection.isEmpty()
++                        && neighbourRegion != null
++                        && nearbyRegions != null
++                        && !nearbyRegions.contains(neighbourRegion)
++                        && primarySourceRegionId >= 0L) {
++                        final double neighbourMspt = extractRollingMspt5s(neighbourRegion);
++                        final int seamFlux = contextualSplitPolicy != null
++                            ? contextualSplitPolicy.querySeamFluxScore(this.world, sectionX, sectionZ, neighbourX, neighbourZ)
++                            : 0;
++                        if (virtualSeam.shouldFenceBridgeMerge(
++                            this.world,
++                            primarySourceRegionId,
++                            maxCollectedMspt,
++                            neighbourRegion.id,
++                            neighbourMspt,
++                            seamFlux,
++                            contextualNowNanos
++                        )) {
++                            virtualSeam.installVirtualSeamEdge(
++                                this.world, sectionX, sectionZ, neighbourX, neighbourZ, contextualNowNanos
++                            );
++                            continue;
++                        }
+                     }
+                     if (nearbyRegions == null) {
+                         nearbyRegions = new ReferenceOpenHashSet<>(((searchRadius * 2 + 1) * (searchRadius * 2 + 1)) >> 1);
+@@ -697,6 +755,8 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         // merge radius is max, since recalculateSections includes the dead or empty sections
+         final int mergeRadius = Math.max(this.regionSectionMergeRadius, this.emptySectionCreateRadius);
+         final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        final io.papermc.paper.threadedregions.spi.VirtualSeamSpi.Provider virtualSeam =
++            io.papermc.paper.threadedregions.spi.VirtualSeamSpi.get();
+ 
+         final List<List<ThreadedRegionSection<R, S>>> newRegions = new ArrayList<>();
+         while (!recalculateSections.isEmpty()) {
+@@ -725,6 +785,9 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                         if (shardFence != null && shardFence.isMergeFenced(this.world, centerX, centerZ, neighbourX, neighbourZ)) {
+                             continue;
+                         }
++                        if (virtualSeam != null && virtualSeam.isVirtualSeamEdge(this.world, centerX, centerZ, neighbourX, neighbourZ)) {
++                            continue;
++                        }
+ 
+                         final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+                         final ThreadedRegionSection<R, S> section = recalculateSections.get(neighbourKey);
+@@ -751,6 +814,66 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             newRegions.add(currRegion);
+         }
+ 
++        // GoldLeaf start - load-weighted min-cut split fallback across zero-flux virtual seams (goldleaf-ADR-061 M3)
++        boolean minCutSplitExecuted = false;
++        if (newRegions.size() == 1
++            && contextualSplit
++            && virtualSeam != null
++            && remainingSections >= 6
++            && remainingSections <= 512) {
++            final List<ThreadedRegionSection<R, S>> allSections = newRegions.get(0);
++            final int n = allSections.size();
++            final long[] secKeys = new long[n];
++            final int[] secLoads = new int[n];
++            final int[] secPlayers = new int[n];
++            final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap keyToIdx = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(n);
++            keyToIdx.defaultReturnValue(-1);
++            for (int i = 0; i < n; i++) {
++                final ThreadedRegionSection<R, S> s = allSections.get(i);
++                secKeys[i] = s.sectionKey;
++                secLoads[i] = s.chunkCount;
++                keyToIdx.put(s.sectionKey, i);
++            }
++            if (region.getData() instanceof TickRegions.TickRegionData tickData && tickData.world != null) {
++                final RegionizedWorldData worldData = tickData.getRegionizedData(tickData.world.worldRegionData);
++                if (worldData != null) {
++                    final java.util.List<net.minecraft.server.level.ServerPlayer> localPlayers = worldData.getLocalPlayers();
++                    for (int p = 0, pLen = localPlayers.size(); p < pLen; p++) {
++                        final net.minecraft.server.level.ServerPlayer sp = localPlayers.get(p);
++                        if (sp == null || sp.isRemoved()) {
++                            continue;
++                        }
++                        final net.minecraft.world.level.ChunkPos cp = sp.chunkPosition();
++                        final long pKey = CoordinateUtils.getChunkKey(cp.x() >> this.sectionChunkShift, cp.z() >> this.sectionChunkShift);
++                        final int idx = keyToIdx.get(pKey);
++                        if (idx >= 0) {
++                            secPlayers[idx]++;
++                            secLoads[idx] += 16;
++                        }
++                    }
++                }
++            }
++            final byte[] side = virtualSeam.computeMinCutPartition(this.world, secKeys, secLoads, secPlayers, n, mergeRadius);
++            if (side != null) {
++                final List<ThreadedRegionSection<R, S>> partA = new ArrayList<>();
++                final List<ThreadedRegionSection<R, S>> partB = new ArrayList<>();
++                for (int i = 0; i < n; i++) {
++                    if (side[i] == 0) {
++                        partA.add(allSections.get(i));
++                    } else {
++                        partB.add(allSections.get(i));
++                    }
++                }
++                if (!partA.isEmpty() && !partB.isEmpty()) {
++                    newRegions.clear();
++                    newRegions.add(partA);
++                    newRegions.add(partB);
++                    minCutSplitExecuted = true;
++                }
++            }
++        }
++        // GoldLeaf end - load-weighted min-cut split fallback
++
+         // now we have split the regions into separate parts, we can split recalculate
+ 
+         if (newRegions.size() == 1) {
+@@ -794,6 +917,31 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             }
+         }
+ 
++        // Install virtual seam edges and detach cross-cut neighbour bits AFTER newRegion.addSection
++        // so any newly-orphaned empty halo section registers in its new region's deadSections (S-002).
++        if (minCutSplitExecuted && virtualSeam != null && newRegions.size() == 2) {
++            final List<ThreadedRegionSection<R, S>> partA = newRegions.get(0);
++            final List<ThreadedRegionSection<R, S>> partB = newRegions.get(1);
++            for (int i = 0, lenA = partA.size(); i < lenA; i++) {
++                final ThreadedRegionSection<R, S> u = partA.get(i);
++                for (int j = 0, lenB = partB.size(); j < lenB; j++) {
++                    final ThreadedRegionSection<R, S> v = partB.get(j);
++                    final int dx = v.sectionX - u.sectionX;
++                    final int dz = v.sectionZ - u.sectionZ;
++                    final int dist = Math.max(Math.abs(dx), Math.abs(dz));
++                    if (dist <= mergeRadius) {
++                        virtualSeam.installVirtualSeamEdge(
++                            this.world, u.sectionX, u.sectionZ, v.sectionX, v.sectionZ, contextualNowNanos
++                        );
++                        if (dist <= this.emptySectionCreateRadius) {
++                            u.decrementNonEmptyNeighbours(dx, dz);
++                            v.decrementNonEmptyNeighbours(-dx, -dz);
++                        }
++                    }
++                }
++            }
++        }
++
+         region.split(newRegionsMap, newRegionsSet);
+ 
+         // only after invoking data callbacks
+@@ -827,6 +975,77 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         return 0.0D;
+     }
+ 
++    /**
++     * Reconciles and merges two adjacent sections after a virtual seam edge dissolves under
++     * sustained causal flux ({@code goldleaf-ADR-061}, {@code goldleaf-ADR-008}).
++     */
++    public void mergeSectionsIfUnfenced(final int sx1, final int sz1, final int sx2, final int sz2) {
++        this.acquireWriteLock();
++        try {
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            if (shardFence != null && shardFence.isMergeFenced(this.world, sx1, sz1, sx2, sz2)) {
++                return;
++            }
++            final io.papermc.paper.threadedregions.spi.VirtualSeamSpi.Provider virtualSeam =
++                io.papermc.paper.threadedregions.spi.VirtualSeamSpi.get();
++            if (virtualSeam != null && virtualSeam.isVirtualSeamEdge(this.world, sx1, sz1, sx2, sz2)) {
++                return;
++            }
++            final ThreadedRegionSection<R, S> s1 = this.sections.get(CoordinateUtils.getChunkKey(sx1, sz1));
++            final ThreadedRegionSection<R, S> s2 = this.sections.get(CoordinateUtils.getChunkKey(sx2, sz2));
++            if (s1 == null || s2 == null) {
++                return;
++            }
++            final ThreadedRegion<R, S> r1 = s1.getRegionPlain();
++            final ThreadedRegion<R, S> r2 = s2.getRegionPlain();
++            if (r1 == null || r2 == null || r1 == r2
++                || r1.state == ThreadedRegion.STATE_DEAD || r2.state == ThreadedRegion.STATE_DEAD) {
++                return;
++            }
++            final int dx = sx2 - sx1;
++            final int dz = sz2 - sz1;
++            if (Math.max(Math.abs(dx), Math.abs(dz)) <= this.emptySectionCreateRadius) {
++                if (!s2.isEmpty()) {
++                    s1.incrementNonEmptyNeighbours(dx, dz);
++                }
++                if (!s1.isEmpty()) {
++                    s2.incrementNonEmptyNeighbours(-dx, -dz);
++                }
++            }
++            ThreadedRegion<R, S> firstUnlockedRegion = null;
++            if (r1.state == ThreadedRegion.STATE_READY) {
++                firstUnlockedRegion = r1;
++            } else if (r2.state == ThreadedRegion.STATE_READY) {
++                firstUnlockedRegion = r2;
++            }
++            final ThreadedRegion<R, S> regionOfInterest =
++                firstUnlockedRegion != null ? firstUnlockedRegion : new ThreadedRegion<>(this);
++            if (firstUnlockedRegion == null) {
++                regionOfInterest.onCreate();
++            }
++            if (r1 != regionOfInterest && !r1.killAndMergeInto(regionOfInterest)) {
++                regionOfInterest.mergeIntoLater(r1);
++            }
++            if (r2 != regionOfInterest && !r2.killAndMergeInto(regionOfInterest)) {
++                regionOfInterest.mergeIntoLater(r2);
++            }
++            if (firstUnlockedRegion != null && firstUnlockedRegion.state == ThreadedRegion.STATE_READY
++                && (!firstUnlockedRegion.mergeIntoLater.isEmpty() || !firstUnlockedRegion.expectingMergeFrom.isEmpty())) {
++                firstUnlockedRegion.state = ThreadedRegion.STATE_TRANSIENT;
++                this.callbacks.onRegionInactive(firstUnlockedRegion);
++            }
++            if (regionOfInterest.state == ThreadedRegion.STATE_TRANSIENT
++                && regionOfInterest.mergeIntoLater.isEmpty()
++                && regionOfInterest.expectingMergeFrom.isEmpty()) {
++                regionOfInterest.state = ThreadedRegion.STATE_READY;
++                this.callbacks.onRegionActive(regionOfInterest);
++            }
++        } finally {
++            this.releaseWriteLock();
++        }
++    }
++
+     public static final class ThreadedRegion<R extends ThreadedRegionData<R, S>, S extends ThreadedRegionSectionData> {
+ 
+         private static final AtomicLong REGION_ID_GENERATOR = new AtomicLong();
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index ffa3ff6f8..668d88556 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -270,10 +270,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         // Folia start - region threading
+         // don't let players move into regions not owned
+         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, minChunkX, minChunkZ, maxChunkX, maxChunkZ)) {
+-            // GoldLeaf start - halo-aware continuous movement across fenced shard seams (ADR-034 / ADR-036, S-004)
++            // GoldLeaf start - halo-aware continuous movement across fenced shard or local virtual seams (ADR-034 / ADR-036 / ADR-061, S-004)
+             final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+                 io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-            if (shardFence == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            final boolean hasVirtualSeams = io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(this);
++            if ((shardFence == null && !hasVirtualSeams) || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+                 return false;
+             }
+             final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+@@ -281,18 +282,24 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+-            final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
+-                io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+-            final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
+-            final boolean currentInRemoteHalo = regionCenter != null
+-                && shardFence.isRemoteLeasedSection(this, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift);
++            final boolean currentInRemoteHalo;
++            if (shardFence != null) {
++                final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++                    io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++                final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
++                currentInRemoteHalo = regionCenter != null
++                    && shardFence.isRemoteLeasedSection(this, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift);
++            } else {
++                currentInRemoteHalo = false;
++            }
+             for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
+                 for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
+                     if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, cx, cz)
+                         && !currentInRemoteHalo
+-                        && !shardFence.isRemoteLeasedSection(this, cx >> regionShift, cz >> regionShift)) {
++                        && (shardFence == null || !shardFence.isRemoteLeasedSection(this, cx >> regionShift, cz >> regionShift))
++                        && (!hasVirtualSeams || !io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(this, cx >> regionShift, cz >> regionShift))) {
+                         return false;
+                     }
+                 }
+             }
+-            // GoldLeaf end - halo-aware continuous movement across fenced shard seams
++            // GoldLeaf end - halo-aware continuous movement across fenced shard or local virtual seams
+         }
+         // Folia end - region threading
+ 
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index e819ea409..435209c3b 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1844,10 +1844,11 @@ public class ServerGamePacketListenerImpl
+                     this.forceSendPlayerSupportBlocks();
+                 }
+ 
+-                // GoldLeaf start - F-001-safe continuous cross-region entry into fenced read-only halo (ADR-034 / ADR-036)
++                // GoldLeaf start - F-001-safe continuous cross-region entry into fenced shard halo or local virtual seam (ADR-034 / ADR-036 / ADR-061)
+                 final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+                     io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-                if (shardFence != null) {
++                final boolean hasVirtualSeams = io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(level);
++                if (shardFence != null || hasVirtualSeams) {
+                     final int targetChunkX = Mth.floor(targetX) >> 4;
+                     final int targetChunkZ = Mth.floor(targetZ) >> 4;
+                     if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, targetChunkX, targetChunkZ)) {
+@@ -1857,9 +1858,17 @@ public class ServerGamePacketListenerImpl
+                         final int targetSectionZ = targetChunkZ >> regionShift;
+                         final int currentSectionX = this.player.chunkPosition().x() >> regionShift;
+                         final int currentSectionZ = this.player.chunkPosition().z() >> regionShift;
+-                        final boolean targetIsRemoteHalo = shardFence.isRemoteLeasedSection(level, targetSectionX, targetSectionZ);
+-                        final boolean currentIsRemoteHalo = shardFence.isRemoteLeasedSection(level, currentSectionX, currentSectionZ);
+-                        if ((targetIsRemoteHalo || currentIsRemoteHalo)
++                        final boolean targetIsRemoteHalo = shardFence != null
++                            && shardFence.isRemoteLeasedSection(level, targetSectionX, targetSectionZ);
++                        final boolean currentIsRemoteHalo = shardFence != null
++                            && shardFence.isRemoteLeasedSection(level, currentSectionX, currentSectionZ);
++                        final boolean localVirtualSeam = hasVirtualSeams
++                            && (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(
++                                level, currentSectionX, currentSectionZ, targetSectionX, targetSectionZ
++                            ) || io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(
++                                level, targetSectionX, targetSectionZ
++                            ));
++                        if ((targetIsRemoteHalo || currentIsRemoteHalo || localVirtualSeam)
+                             && level.getChunkSource().getChunkAtIfLoadedImmediately(targetChunkX, targetChunkZ) != null) {
+                             if (targetIsRemoteHalo) {
+                                 final String targetShard = shardFence.resolveRemoteShardId(level, targetSectionX, targetSectionZ);
+@@ -1883,7 +1892,7 @@ public class ServerGamePacketListenerImpl
+                         }
+                     }
+                 }
+-                // GoldLeaf end - F-001-safe continuous cross-region entry into fenced read-only halo
++                // GoldLeaf end - F-001-safe continuous cross-region entry into fenced shard halo or local virtual seam
+ 
+                 this.player.move(MoverType.PLAYER, new Vec3(xDist, yDist, zDist));
+                 if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 100231fec..91617af42 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1256,7 +1256,8 @@ public abstract class Entity
+         }
+         final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+             io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-        if (shardFence == null) {
++        final boolean hasVirtualSeams = io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(serverLevel);
++        if (shardFence == null && !hasVirtualSeams) {
+             return false;
+         }
+         final int targetChunkX = Mth.floor(newPosition.x) >> 4;
+@@ -1270,9 +1271,17 @@ public abstract class Entity
+         final int targetSectionZ = targetChunkZ >> regionShift;
+         final int currentSectionX = this.chunkPosition().x() >> regionShift;
+         final int currentSectionZ = this.chunkPosition().z() >> regionShift;
+-        final boolean targetIsRemoteHalo = shardFence.isRemoteLeasedSection(serverLevel, targetSectionX, targetSectionZ);
+-        final boolean currentIsRemoteHalo = shardFence.isRemoteLeasedSection(serverLevel, currentSectionX, currentSectionZ);
+-        if ((!targetIsRemoteHalo && !currentIsRemoteHalo)
++        final boolean targetIsRemoteHalo = shardFence != null
++            && shardFence.isRemoteLeasedSection(serverLevel, targetSectionX, targetSectionZ);
++        final boolean currentIsRemoteHalo = shardFence != null
++            && shardFence.isRemoteLeasedSection(serverLevel, currentSectionX, currentSectionZ);
++        final boolean localVirtualSeam = hasVirtualSeams
++            && (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(
++                serverLevel, currentSectionX, currentSectionZ, targetSectionX, targetSectionZ
++            ) || io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(
++                serverLevel, targetSectionX, targetSectionZ
++            ));
++        if ((!targetIsRemoteHalo && !currentIsRemoteHalo && !localVirtualSeam)
+             || serverLevel.getChunkSource().getChunkAtIfLoadedImmediately(targetChunkX, targetChunkZ) == null) {
+             return false;
+         }
+@@ -1771,18 +1780,27 @@ public abstract class Entity
+     }
+ 
+     protected float getBlockJumpFactor() {
+-        float jumpFactorHere = this.level().getBlockState(this.blockPosition()).getBlock().getJumpFactor();
+-        float jumpFactorBelow = this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getJumpFactor();
+-        return jumpFactorHere == 1.0 ? jumpFactorBelow : jumpFactorHere;
++        BlockState stateHere = this.level().getBlockStateIfLoaded(this.blockPosition()); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        float jumpFactorHere = stateHere != null ? stateHere.getBlock().getJumpFactor() : 1.0F;
++        if (jumpFactorHere != 1.0F) {
++            return jumpFactorHere;
++        }
++        BlockState stateBelow = this.level().getBlockStateIfLoaded(this.getBlockPosBelowThatAffectsMyMovement());
++        return stateBelow != null ? stateBelow.getBlock().getJumpFactor() : 1.0F;
+     }
+ 
+     protected float getBlockSpeedFactor() {
+-        BlockState state = this.level().getBlockState(this.blockPosition());
++        BlockState state = this.level().getBlockStateIfLoaded(this.blockPosition()); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        if (state == null) {
++            return 1.0F;
++        }
+         float speedFactorHere = state.getBlock().getSpeedFactor();
+         if (!state.is(Blocks.WATER) && !state.is(Blocks.BUBBLE_COLUMN)) {
+-            return speedFactorHere == 1.0
+-                ? this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor()
+-                : speedFactorHere;
++            if (speedFactorHere != 1.0F) {
++                return speedFactorHere;
++            }
++            BlockState stateBelow = this.level().getBlockStateIfLoaded(this.getBlockPosBelowThatAffectsMyMovement());
++            return stateBelow != null ? stateBelow.getBlock().getSpeedFactor() : 1.0F;
+         } else {
+             return speedFactorHere;
+         }
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 0f77405cb..ecf9bc212 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -84,19 +84,23 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> im
+         }
+         final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+             io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-        if (shardFence == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++        final boolean hasVirtualSeams = io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(this.world);
++        if ((shardFence == null && !hasVirtualSeams) || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+             return false;
+         }
+         final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+         final int regionShift = rawShift >= 31 ? 4 : rawShift;
+         final int targetSx = chunkX >> regionShift;
+         final int targetSz = chunkZ >> regionShift;
+-        if (shardFence.isRemoteLeasedSection(this.world, targetSx, targetSz)) {
++        if (shardFence != null && shardFence.isRemoteLeasedSection(this.world, targetSx, targetSz)) {
++            return true;
++        }
++        if (hasVirtualSeams && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(this.world, targetSx, targetSz)) {
+             return true;
+         }
+         final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
+             io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+-        if (currentRegion != null) {
++        if (shardFence != null && currentRegion != null) {
+             final ChunkPos center = currentRegion.getCenterChunk();
+             if (center != null
+                 && shardFence.isMergeFenced(this.world, center.x() >> regionShift, center.z() >> regionShift, targetSx, targetSz)) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 180bf8cbe..361adee21 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1147,6 +1147,41 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+         }
+         // GoldLeaf end - cross-seam read-only halo fence
++        // GoldLeaf start - local virtual seam cross-region block edit routing & causal flux dissolution (goldleaf-ADR-061, F-001)
++        if (this instanceof ServerLevel serverLevel
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, pos)
++            && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(serverLevel)) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            final int targetSx = (pos.getX() >> 4) >> regionShift;
++            final int targetSz = (pos.getZ() >> 4) >> regionShift;
++            if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, targetSx, targetSz)) {
++                for (int d = 0; d < 4; d++) {
++                    final int nx = targetSx + (d == 0 ? 1 : d == 1 ? -1 : 0);
++                    final int nz = targetSz + (d == 2 ? 1 : d == 3 ? -1 : 0);
++                    if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(serverLevel, nx, nz, targetSx, targetSz)
++                        && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, nx << regionShift, nz << regionShift)) {
++                        if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.recordCrossSeamCausalFlux(serverLevel, nx, nz, targetSx, targetSz)) {
++                            serverLevel.regioniser.mergeSectionsIfUnfenced(nx, nz, targetSx, targetSz);
++                        }
++                        break;
++                    }
++                }
++                if (!this.isInValidBounds(pos) || (!this.isClientSide() && this.isDebug())) {
++                    return false;
++                }
++                final BlockPos immutablePos = pos.immutable();
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                    serverLevel,
++                    immutablePos.getX() >> 4,
++                    immutablePos.getZ() >> 4,
++                    () -> serverLevel.setBlock(immutablePos, blockState, updateFlags, updateLimit)
++                );
++                return true;
++            }
++        }
++        // GoldLeaf end - local virtual seam cross-region block edit routing
+         if (this instanceof ServerLevel serverLevel
+             && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, pos)) {
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+@@ -1945,17 +1980,20 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     private @Nullable AABB clampCrossSeamEntityQueryBox(final AABB bb) {
+         final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+             io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-        if (shardFence == null
+-            || !(this instanceof ServerLevel serverLevel)
++        if (!(this instanceof ServerLevel serverLevel)
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
+             || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, bb)) {
+             return bb;
+         }
++        final boolean hasVirtualSeams = io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(serverLevel);
++        if (shardFence == null && !hasVirtualSeams) {
++            return bb;
++        }
+         final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+         final int regionShift = rawShift >= 31 ? 4 : rawShift;
+         final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
+             io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+-        if (currentRegion != null) {
++        if (shardFence != null && currentRegion != null) {
+             final ChunkPos regionCenter = currentRegion.getCenterChunk();
+             if (regionCenter != null
+                 && shardFence.isRemoteLeasedSection(serverLevel, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift)) {
+@@ -1975,33 +2013,46 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         double maxX = bb.maxX;
+         double minZ = bb.minZ;
+         double maxZ = bb.maxZ;
+-        boolean trimmedRemote = false;
++        boolean trimmedSeam = false;
+         for (int sx = minSx; sx <= maxSx; sx++) {
+             for (int sz = minSz; sz <= maxSz; sz++) {
+-                if (shardFence.isRemoteLeasedSection(serverLevel, sx, sz)) {
+-                    trimmedRemote = true;
++                if ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, sx, sz))
++                    || (hasVirtualSeams
++                        && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, sx << regionShift, sz << regionShift)
++                        && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, sx, sz))) {
++                    trimmedSeam = true;
+                 }
+             }
+         }
+-        if (!trimmedRemote) {
++        if (!trimmedSeam) {
+             return bb;
+         }
+-        // Clamp away remote-leased border sections along X and Z.
++        // Clamp away remote-leased or locally virtual-seamed unowned border sections along X and Z.
+         final int centerSx = (Mth.floor((bb.minX + bb.maxX) * 0.5D) >> 4) >> regionShift;
+         final int centerSz = (Mth.floor((bb.minZ + bb.maxZ) * 0.5D) >> 4) >> regionShift;
+-        if (shardFence.isRemoteLeasedSection(serverLevel, centerSx, centerSz)) {
++        final boolean centerUnownedSeam = (shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, centerSz))
++            || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerSx << regionShift, centerSz << regionShift));
++        if (centerUnownedSeam) {
+             return null;
+         }
+-        if (minSx < centerSx && shardFence.isRemoteLeasedSection(serverLevel, minSx, centerSz)) {
++        if (minSx < centerSx
++            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, minSx, centerSz))
++                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, minSx << regionShift, centerSz << regionShift)))) {
+             minX = Math.max(minX, (double) (centerSx * sectionBlocks));
+         }
+-        if (maxSx > centerSx && shardFence.isRemoteLeasedSection(serverLevel, maxSx, centerSz)) {
++        if (maxSx > centerSx
++            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, maxSx, centerSz))
++                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, maxSx << regionShift, centerSz << regionShift)))) {
+             maxX = Math.min(maxX, (double) ((centerSx + 1) * sectionBlocks) - 1.0E-4D);
+         }
+-        if (minSz < centerSz && shardFence.isRemoteLeasedSection(serverLevel, centerSx, minSz)) {
++        if (minSz < centerSz
++            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, minSz))
++                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerSx << regionShift, minSz << regionShift)))) {
+             minZ = Math.max(minZ, (double) (centerSz * sectionBlocks));
+         }
+-        if (maxSz > centerSz && shardFence.isRemoteLeasedSection(serverLevel, centerSx, maxSz)) {
++        if (maxSz > centerSz
++            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, maxSz))
++                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerSx << regionShift, maxSz << regionShift)))) {
+             maxZ = Math.min(maxZ, (double) ((centerSz + 1) * sectionBlocks) - 1.0E-4D);
+         }
+         if (minX > maxX || minZ > maxZ) {
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index edf52dc69..6aed4274a 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -76,6 +76,27 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+                 // shard owns the neighbor side (goldleaf-ADR-001/ADR-034, F-001).
+                 return;
+             }
++            if (this.level instanceof net.minecraft.server.level.ServerLevel serverLevel
++                && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(serverLevel)) {
++                final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                final int targetSx = (pos.getX() >> 4) >> regionShift;
++                final int targetSz = (pos.getZ() >> 4) >> regionShift;
++                if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, targetSx, targetSz)) {
++                    for (int d = 0; d < 4; d++) {
++                        final int nx = targetSx + (d == 0 ? 1 : d == 1 ? -1 : 0);
++                        final int nz = targetSz + (d == 2 ? 1 : d == 3 ? -1 : 0);
++                        if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(serverLevel, nx, nz, targetSx, targetSz)
++                            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, nx << regionShift, nz << regionShift)) {
++                            if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.recordCrossSeamCausalFlux(serverLevel, nx, nz, targetSx, targetSz)) {
++                                serverLevel.regioniser.mergeSectionsIfUnfenced(nx, nz, targetSx, targetSz);
++                            }
++                            break;
++                        }
++                    }
++                    return;
++                }
++            }
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                 // Cross-region neighbor update suppressed off-owner when Engine-Managed Locality is active (F-001).
+                 return;

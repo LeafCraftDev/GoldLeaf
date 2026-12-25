@@ -1,0 +1,1245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:44:07 -0600
+Subject: [PATCH] Paper Layer 1: NaturalSpawner lookup, chunk-hint biome, and
+ spawn-range fast-paths
+
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 41dde103ccf6e1c806e898f870d9b7189c370fd3..6c8e06f1fce038dd2bc590ace4a2c911eeb85458 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -242,10 +242,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         if (!this.level.paperConfig().entities.spawning.perPlayerMobSpawns) {
+             return;
+         }
++        this.updatePlayerMobTypeMap(entity, this.level.moonrise$getNearbyPlayers());
++    }
+ 
++    public void updatePlayerMobTypeMap(
++        final Entity entity,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers
++    ) {
+         final int index = entity.getType().getCategory().ordinal();
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> inRange =
+-            this.level.moonrise$getNearbyPlayers().getPlayers(entity.chunkPosition(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
++            nearbyPlayers.getPlayers(entity.chunkPosition(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
+         if (inRange == null) {
+             return;
+         }
+@@ -707,16 +713,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+ 
+     // Paper start - optimise chunk tick iteration
+-    private boolean isChunkNearPlayer(final ChunkMap chunkMap, final ChunkPos chunkPos, final LevelChunk levelChunk) {
+-        final ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData chunkData = ((ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkSystemLevelChunk)levelChunk).moonrise$getChunkHolder().holderData;
+-        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk nearbyPlayers = this.level.moonrise$getNearbyPlayers().getChunk(chunkPos); // Folia - region threading
+-        if (nearbyPlayers == null) {
+-            return false;
+-        }
+-
++    private boolean isChunkNearPlayer(
++        final ChunkMap chunkMap,
++        final ChunkPos chunkPos,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers
++    ) {
+         // Note: cannot use narrow on Paper due to custom spawn range
+-
+-        final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players = nearbyPlayers.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players =
++            nearbyPlayers.getPlayers(chunkPos, ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
+ 
+         if (players == null) {
+             return false;
+@@ -745,7 +749,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     public void collectSpawningChunks(final List<LevelChunk> output) {
+         // Paper start - optimise chunk tick iteration
+-        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.level.chunk.LevelChunk> tickingChunks = this.level.getCurrentWorldData().getEntityTickingChunks(); // Folia - region threading
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level.getCurrentWorldData(); // Folia - region threading
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.level.chunk.LevelChunk> tickingChunks = worldData.getEntityTickingChunks(); // Folia - region threading
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = worldData.getNearbyPlayers(); // Folia - hoist per-region NearbyPlayers
+ 
+         final LevelChunk[] raw = tickingChunks.getRawDataUnchecked();
+         final int size = tickingChunks.size();
+@@ -754,7 +760,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         for (int i = 0; i < size; ++i) {
+             final LevelChunk levelChunk = raw[i];
+ 
+-            if (!this.isChunkNearPlayer((ChunkMap)(Object)this, levelChunk.getPos(), levelChunk)) {
++            if (!this.isChunkNearPlayer((ChunkMap)(Object)this, levelChunk.getPos(), nearbyPlayers)) {
+                 continue;
+             }
+ 
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 69c2a94b8e63e349681420279cd4e810bb565134..86750009d909a807cbdfd5c1790d732beeab985c 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -602,9 +602,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                 }
+                 // Paper end - per player mob spawning backoff
+             }
+-            spawnCookie = NaturalSpawner.createState(chunkCount, this.level, this::getFullChunk, null, true);
++            spawnCookie = NaturalSpawner.createState(chunkCount, this.level, this, null, true);
+         } else {
+-            spawnCookie = NaturalSpawner.createState(chunkCount, this.level, this::getFullChunk, !this.level.paperConfig().entities.spawning.perPlayerMobSpawns ? new LocalMobCapCalculator(this.chunkMap) : null, false);
++            spawnCookie = NaturalSpawner.createState(chunkCount, this.level, this, !this.level.paperConfig().entities.spawning.perPlayerMobSpawns ? new LocalMobCapCalculator(this.chunkMap) : null, false);
+         }
+         } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.MOB_SPAWN_ENTITY_COUNT); } // Folia - profiler
+         // Paper end - Optional per player mob spawns
+@@ -643,9 +643,52 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+             foliaProfiler.startTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.SPAWN_TICK); try { // Folia - profiler
+             foliaProfiler.addCounter(ca.spottedleaf.leafprofiler.LProfilerRegistry.SPAWN_CHUNK_COUNT, (long)spawningChunks.size()); // Folia - profiler
+-            for (LevelChunk chunk : spawningChunks) {
+-                this.tickSpawningChunk(chunk, spawningCategories, spawnCookie);
++            // Paper start - hoist shardFence, per-category spawn limits, localPlayers, and NearbyPlayers out of spawning loop
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            final int regionShift;
++            if (shardFence != null) {
++                final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                regionShift = rawShift >= 31 ? 4 : rawShift;
++            } else {
++                regionShift = 4;
+             }
++            int[] categoryLimits = null;
++            if (!spawningCategories.isEmpty() && this.level.paperConfig().entities.spawning.perPlayerMobSpawns) {
++                categoryLimits = new int[ServerPlayer.MOBCATEGORY_TOTAL_ENUMS];
++                for (int c = 0, clen = spawningCategories.size(); c < clen; c++) {
++                    final MobCategory mobCategory = spawningCategories.get(c);
++                    int limit = mobCategory.getMaxInstancesPerChunk();
++                    final org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
++                    if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
++                        limit = this.level.getWorld().getSpawnLimit(spawnCategory);
++                    }
++                    categoryLimits[mobCategory.ordinal()] = limit;
++                }
++            }
++            final List<ServerPlayer> localPlayers = regionizedWorldData.getLocalPlayers();
++            final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = regionizedWorldData.getNearbyPlayers();
++            final boolean allowSpawnRangeFastPath = shardFence == null;
++            final boolean thunderAllowed = !this.level.paperConfig().environment.disableThunder && this.level.spigotConfig.thunderChance > 0;
++            final net.minecraft.world.level.border.WorldBorder worldBorder = this.level.getWorldBorder();
++            final boolean hasSpawningCategories = !spawningCategories.isEmpty();
++            for (int i = 0, len = spawningChunks.size(); i < len; i++) {
++                this.tickSpawningChunk(
++                    spawningChunks.get(i),
++                    spawningCategories,
++                    spawnCookie,
++                    shardFence,
++                    regionShift,
++                    categoryLimits,
++                    localPlayers,
++                    nearbyPlayers,
++                    allowSpawnRangeFastPath,
++                    thunderAllowed,
++                    worldBorder,
++                    hasSpawningCategories
++                );
++            }
++            // Paper end - hoist shardFence, per-category spawn limits, localPlayers, and NearbyPlayers out of spawning loop
+             } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.SPAWN_TICK); } // Folia - profiler
+         } finally {
+             spawningChunks.clear();
+@@ -663,28 +706,37 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         profiler.pop();
+     }
+ 
+-    private void tickSpawningChunk(final LevelChunk chunk, final List<MobCategory> spawningCategories, final NaturalSpawner.SpawnState spawnCookie) {
++    private void tickSpawningChunk(
++        final LevelChunk chunk,
++        final List<MobCategory> spawningCategories,
++        final NaturalSpawner.SpawnState spawnCookie,
++        final io.papermc.paper.threadedregions.spi.@Nullable RegionShardFence shardFence,
++        final int regionShift,
++        final int @Nullable [] categoryLimits,
++        final List<ServerPlayer> localPlayers,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers,
++        final boolean allowSpawnRangeFastPath,
++        final boolean thunderAllowed,
++        final net.minecraft.world.level.border.WorldBorder worldBorder,
++        final boolean hasSpawningCategories
++    ) {
+         ChunkPos chunkPos = chunk.getPos();
+         // GoldLeaf start - read-only remote halo chunks never spawn mobs or thunder (ADR-034 / ADR-036, F-001)
+-        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+-            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+-        if (shardFence != null) {
+-            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+-            final int regionShift = rawShift >= 31 ? 4 : rawShift;
+-            if (shardFence.isRemoteLeasedSection(this.level, chunkPos.x() >> regionShift, chunkPos.z() >> regionShift)) {
+-                return;
+-            }
++        if (shardFence != null
++            && shardFence.isRemoteLeasedSection(this.level, chunkPos.x() >> regionShift, chunkPos.z() >> regionShift)) {
++            return;
+         }
+         // GoldLeaf end - read-only remote halo chunks never spawn mobs or thunder
+         chunk.incrementInhabitedTime();
+-        if (true) { // Paper - rewrite chunk system
++        if (thunderAllowed && this.level.isRaining() && this.level.isThundering()) { // Paper - skip Profiler.push/pop when not thundering
+             this.level.tickThunder(chunk);
+         }
+ 
+-        if (!spawningCategories.isEmpty()) {
+-            if (this.level.getWorldBorder().isWithinBounds(chunkPos)) { // Paper - rewrite chunk system
+-                NaturalSpawner.spawnForChunk(this.level, chunk, spawnCookie, spawningCategories);
+-            }
++        if (hasSpawningCategories && worldBorder.isWithinBounds(chunkPos)) { // Paper - rewrite chunk system
++            NaturalSpawner.spawnForChunk(
++                this.level, chunk, spawnCookie, spawningCategories,
++                categoryLimits, localPlayers, nearbyPlayers, allowSpawnRangeFastPath
++            );
+         }
+     }
+ 
+diff --git a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+index 8a02c4e45c896711962a798e77298681241a9e8b..633b94b9245f98c49a23413d0af36c83209415b0 100644
+--- a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
++++ b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+@@ -27,6 +27,13 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class EnvironmentAttributeSystem implements EnvironmentAttributeReader {
+     private final Map<EnvironmentAttribute<?>, EnvironmentAttributeSystem.ValueSampler<?>> attributeSamplers = new Reference2ObjectOpenHashMap<>();
++    // Paper start - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
++    private final boolean paper$naturalMobSpawnsFastPath;
++    private final net.minecraft.world.level.biome.MobSpawnSettings paper$naturalMobSpawnsBaseValue;
++    private final @Nullable BiomeManager paper$naturalMobSpawnsBiomeManager;
++    private final @Nullable Reference2ObjectOpenHashMap<Biome, net.minecraft.world.level.biome.MobSpawnSettings> paper$biomeMobSpawns;
++    private final it.unimi.dsi.fastutil.objects.@Nullable ReferenceOpenHashSet<net.minecraft.world.entity.EntityType<?>> paper$mobSpawnCostEntities;
++    // Paper end - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
+ 
+     private EnvironmentAttributeSystem(final Map<EnvironmentAttribute<?>, List<EnvironmentAttributeLayer<?>>> layersByAttribute) {
+         layersByAttribute.forEach(
+@@ -36,6 +43,54 @@ public class EnvironmentAttributeSystem implements EnvironmentAttributeReader {
+                     this.bakeLayerSampler((EnvironmentAttribute<?>)attribute, (List<? extends EnvironmentAttributeLayer<?>>)layers)
+                 )
+         );
++        // Paper start - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
++        @SuppressWarnings("unchecked")
++        final ValueSampler<net.minecraft.world.level.biome.MobSpawnSettings> spawnSampler =
++            (ValueSampler<net.minecraft.world.level.biome.MobSpawnSettings>) this.attributeSamplers.get(EnvironmentAttributes.NATURAL_MOB_SPAWNS);
++        if (spawnSampler == null) {
++            this.paper$naturalMobSpawnsFastPath = true;
++            this.paper$naturalMobSpawnsBaseValue = EnvironmentAttributes.NATURAL_MOB_SPAWNS.defaultValue();
++            this.paper$naturalMobSpawnsBiomeManager = null;
++            this.paper$biomeMobSpawns = null;
++            this.paper$mobSpawnCostEntities = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(
++                this.paper$naturalMobSpawnsBaseValue.allSpawnCosts().keySet()
++            );
++        } else if (spawnSampler.layers.isEmpty()) {
++            this.paper$naturalMobSpawnsFastPath = true;
++            this.paper$naturalMobSpawnsBaseValue = EnvironmentAttributes.NATURAL_MOB_SPAWNS.sanitizeValue(spawnSampler.baseValue);
++            this.paper$naturalMobSpawnsBiomeManager = null;
++            this.paper$biomeMobSpawns = null;
++            this.paper$mobSpawnCostEntities = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(
++                this.paper$naturalMobSpawnsBaseValue.allSpawnCosts().keySet()
++            );
++        } else if (spawnSampler.layers.size() == 1
++            && spawnSampler.layers.getFirst() instanceof BiomeAttributeLayer<net.minecraft.world.level.biome.MobSpawnSettings> biomeLayer
++            && EnvironmentAttributes.NATURAL_MOB_SPAWNS.isFullResolutionBiomes()) {
++            this.paper$naturalMobSpawnsFastPath = true;
++            this.paper$naturalMobSpawnsBaseValue = spawnSampler.baseValue;
++            this.paper$naturalMobSpawnsBiomeManager = biomeLayer.biomeManager;
++            final Reference2ObjectOpenHashMap<Biome, net.minecraft.world.level.biome.MobSpawnSettings> byBiome =
++                new Reference2ObjectOpenHashMap<>(64);
++            final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<net.minecraft.world.entity.EntityType<?>> costEntities =
++                new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(spawnSampler.baseValue.allSpawnCosts().keySet());
++            biomeLayer.biomes.listElements().forEach(holder -> {
++                final Biome biome = holder.value();
++                final net.minecraft.world.level.biome.MobSpawnSettings resolved = EnvironmentAttributes.NATURAL_MOB_SPAWNS.sanitizeValue(
++                    biome.getAttributes().applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, spawnSampler.baseValue)
++                );
++                byBiome.put(biome, resolved);
++                costEntities.addAll(resolved.allSpawnCosts().keySet());
++            });
++            this.paper$biomeMobSpawns = byBiome;
++            this.paper$mobSpawnCostEntities = costEntities;
++        } else {
++            this.paper$naturalMobSpawnsFastPath = false;
++            this.paper$naturalMobSpawnsBaseValue = EnvironmentAttributes.NATURAL_MOB_SPAWNS.defaultValue();
++            this.paper$naturalMobSpawnsBiomeManager = null;
++            this.paper$biomeMobSpawns = null;
++            this.paper$mobSpawnCostEntities = null;
++        }
++        // Paper end - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
+     }
+ 
+     private <Value> EnvironmentAttributeSystem.ValueSampler<Value> bakeLayerSampler(
+@@ -84,26 +139,82 @@ public class EnvironmentAttributeSystem implements EnvironmentAttributeReader {
+         Stream<EnvironmentAttribute<?>> attributesProvidedByBiomes = biomes.listElements()
+             .flatMap(biome -> biome.value().getAttributes().keySet().stream())
+             .distinct();
+-        attributesProvidedByBiomes.forEach(attribute -> addBiomeLayerForAttribute(builder, (EnvironmentAttribute<?>)attribute, biomeManager));
++        attributesProvidedByBiomes.forEach(attribute -> addBiomeLayerForAttribute(builder, (EnvironmentAttribute<?>)attribute, biomeManager, biomes));
+     }
+ 
+     private static <Value> void addBiomeLayerForAttribute(
+-        final EnvironmentAttributeSystem.Builder builder, final EnvironmentAttribute<Value> attribute, final BiomeManager biomeManager
++        final EnvironmentAttributeSystem.Builder builder,
++        final EnvironmentAttribute<Value> attribute,
++        final BiomeManager biomeManager,
++        final HolderLookup<Biome> biomes
+     ) {
+-        builder.addPositionalLayer(
+-            attribute,
+-            (baseValue, pos, biomeWeights) -> {
+-                if (biomeWeights != null && attribute.isSpatiallyInterpolated()) {
+-                    return biomeWeights.applyAttributeLayer(attribute, baseValue);
+-                }
++        builder.addPositionalLayer(attribute, new BiomeAttributeLayer<>(attribute, biomeManager, biomes));
++    }
++
++    private static final class BiomeAttributeLayer<Value> implements EnvironmentAttributeLayer.Positional<Value> {
++        private final EnvironmentAttribute<Value> attribute;
++        private final BiomeManager biomeManager;
++        private final HolderLookup<Biome> biomes;
++
++        private BiomeAttributeLayer(
++            final EnvironmentAttribute<Value> attribute,
++            final BiomeManager biomeManager,
++            final HolderLookup<Biome> biomes
++        ) {
++            this.attribute = attribute;
++            this.biomeManager = biomeManager;
++            this.biomes = biomes;
++        }
+ 
+-                Holder<Biome> biome = attribute.isFullResolutionBiomes()
+-                    ? biomeManager.getBiome(Mth.floor(pos.x), Mth.floor(pos.y), Mth.floor(pos.z))
+-                    : biomeManager.getNoiseBiomeAtPosition(pos.x, pos.y, pos.z);
+-                return biome.value().getAttributes().applyModifier(attribute, baseValue);
++        @Override
++        public Value applyPositional(final Value baseValue, final Vec3 pos, final @Nullable SpatialAttributeInterpolator biomeWeights) {
++            if (biomeWeights != null && this.attribute.isSpatiallyInterpolated()) {
++                return biomeWeights.applyAttributeLayer(this.attribute, baseValue);
+             }
++
++            Holder<Biome> biome = this.attribute.isFullResolutionBiomes()
++                ? this.biomeManager.getBiome(Mth.floor(pos.x), Mth.floor(pos.y), Mth.floor(pos.z))
++                : this.biomeManager.getNoiseBiomeAtPosition(pos.x, pos.y, pos.z);
++            return biome.value().getAttributes().applyModifier(this.attribute, baseValue);
++        }
++    }
++
++    // Paper start - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
++    public boolean paper$hasAnyMobSpawnCost(final net.minecraft.world.entity.EntityType<?> type) {
++        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<net.minecraft.world.entity.EntityType<?>> costs = this.paper$mobSpawnCostEntities;
++        return costs == null || (!costs.isEmpty() && costs.contains(type));
++    }
++
++    public net.minecraft.world.level.biome.MobSpawnSettings paper$getNaturalMobSpawns(
++        final int x,
++        final int y,
++        final int z,
++        final net.minecraft.world.level.chunk.@Nullable ChunkAccess hintChunk
++    ) {
++        if (!this.paper$naturalMobSpawnsFastPath) {
++            return this.getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, new Vec3(x + 0.5, y + 0.5, z + 0.5), null);
++        }
++        final BiomeManager bm = this.paper$naturalMobSpawnsBiomeManager;
++        if (bm == null) {
++            return this.paper$naturalMobSpawnsBaseValue;
++        }
++        final Holder<Biome> biome = bm.getBiome(x, y, z, hintChunk);
++        return this.paper$getNaturalMobSpawnsForBiome(biome.value());
++    }
++
++    public net.minecraft.world.level.biome.MobSpawnSettings paper$getNaturalMobSpawnsForBiome(final Biome biome) {
++        final Reference2ObjectOpenHashMap<Biome, net.minecraft.world.level.biome.MobSpawnSettings> map = this.paper$biomeMobSpawns;
++        if (map != null) {
++            final net.minecraft.world.level.biome.MobSpawnSettings cached = map.get(biome);
++            if (cached != null) {
++                return cached;
++            }
++        }
++        return EnvironmentAttributes.NATURAL_MOB_SPAWNS.sanitizeValue(
++            biome.getAttributes().applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, this.paper$naturalMobSpawnsBaseValue)
+         );
+     }
++    // Paper end - precomputed NATURAL_MOB_SPAWNS fast-path & MobSpawnCost entity set
+ 
+     // Folia start - region threading
+     // we need to copy the samplers so that the tick caching is not subject to race conditions
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 349551e91815d076d8b642a8754bd091432d2d61..a90fa67b68fc8c410f753f787b7c07d8ac6a5476 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -134,6 +134,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     @Deprecated
+     private final RandomSource soundSeedGenerator = RandomSource.createThreadSafe();
+     private final Holder<DimensionType> dimensionTypeRegistration;
++    private final boolean canHaveWeather; // Paper - cache immutable weather capability
+     protected final WritableLevelData levelData;
+     private final boolean isClientSide;
+     private final BiomeManager biomeManager;
+@@ -809,6 +810,12 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+      */
+     @Override
+     public Holder<Biome> getNoiseBiome(final int x, final int y, final int z) {
++        if (this instanceof ServerLevel) {
++            final ChunkAccess full = this.getChunkIfLoadedImmediately(x >> 2, z >> 2);
++            if (full != null) {
++                return full.getNoiseBiome(x, y, z);
++            }
++        }
+         final ChunkAccess chunk = this.getChunk(x >> 2, z >> 2, ChunkStatus.BIOMES, false);
+ 
+         return chunk != null ? chunk.getNoiseBiome(x, y, z) : this.getUncachedNoiseBiome(x, y, z);
+@@ -881,6 +888,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         // CraftBukkit end
+         this.levelData = levelData;
+         this.dimensionTypeRegistration = dimensionTypeRegistration;
++        this.canHaveWeather = dimType.hasSkyLight() && !dimType.hasCeiling() && dimension != END; // Paper - cache immutable weather capability
+         this.dimension = dimension;
+         this.isClientSide = isClientSide;
+         this.thread = Thread.currentThread();
+@@ -2180,7 +2188,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     }
+ 
+     public boolean canHaveWeather() {
+-        return this.dimensionType().hasSkyLight() && !this.dimensionType().hasCeiling() && this.dimension() != END;
++        return this.canHaveWeather; // Paper - cache immutable weather capability
+     }
+ 
+     public boolean isThundering() {
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 7714c3704961411a0720a23d2b95ed12d302fb61..2f8e682195dee1585a2aad8644a89d0d5f12da37 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -80,16 +80,23 @@ public final class NaturalSpawner {
+         final boolean countMobs
+     ) {
+         // Paper end - Optional per player mob spawns
+-        Iterable<Entity> entities = level.getCurrentWorldData().getLoadedEntities(); // Folia - region threading
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level.getCurrentWorldData(); // Folia - region threading
++        Iterable<Entity> entities = worldData.getLoadedEntities(); // Folia - region threading
+         PotentialCalculator spawnPotential = new PotentialCalculator();
+         Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
++        final net.minecraft.world.attribute.EnvironmentAttributeSystem envAttrs = level.environmentAttributes();
++        final boolean countAllMobs = level.paperConfig().entities.spawning.countAllMobsForSpawning;
++        final boolean perPlayerMobSpawns = countMobs && level.paperConfig().entities.spawning.perPlayerMobSpawns;
++        final net.minecraft.server.level.ChunkMap chunkMap = perPlayerMobSpawns ? level.getChunkSource().chunkMap : null;
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = perPlayerMobSpawns ? worldData.getNearbyPlayers() : null;
+ 
+         for (Entity entity : entities) {
+             if (!(entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence()))) {
+-                MobCategory category = entity.getType().getCategory();
++                final EntityType<?> entityType = entity.getType();
++                MobCategory category = entityType.getCategory();
+                 if (category != MobCategory.MISC) {
+                     // Paper start - Only count natural spawns
+-                    if (!entity.level().paperConfig().entities.spawning.countAllMobsForSpawning &&
++                    if (!countAllMobs &&
+                         !(entity.spawnReason == org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL ||
+                             entity.spawnReason == org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN)) {
+                         continue;
+@@ -97,10 +104,12 @@ public final class NaturalSpawner {
+                     // Paper end - Only count natural spawns
+                     BlockPos pos = entity.blockPosition();
+                     chunkGetter.query(ChunkPos.pack(pos), chunk -> {
+-                        MobSpawnSettings naturalMobSpawns = level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
+-                        MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(entity.getType());
+-                        if (mobSpawnCost != null) {
+-                            spawnPotential.addCharge(entity.blockPosition(), mobSpawnCost.charge());
++                        if (envAttrs.paper$hasAnyMobSpawnCost(entityType)) {
++                            MobSpawnSettings naturalMobSpawns = envAttrs.paper$getNaturalMobSpawns(pos.getX(), pos.getY(), pos.getZ(), chunk);
++                            MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(entityType);
++                            if (mobSpawnCost != null) {
++                                spawnPotential.addCharge(pos, mobSpawnCost.charge());
++                            }
+                         }
+ 
+                         if (localMobCapCalculator != null && entity instanceof Mob) { // Paper - Optional per player mob spawns
+@@ -109,8 +118,8 @@ public final class NaturalSpawner {
+ 
+                         mobCounts.addTo(category, 1);
+                         // Paper start - Optional per player mob spawns
+-                        if (countMobs) {
+-                            ((ServerLevel) chunk.getLevel()).getChunkSource().chunkMap.updatePlayerMobTypeMap(entity);
++                        if (chunkMap != null) {
++                            chunkMap.updatePlayerMobTypeMap(entity, nearbyPlayers);
+                         }
+                         // Paper end - Optional per player mob spawns
+                     });
+@@ -121,6 +130,62 @@ public final class NaturalSpawner {
+         return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator);
+     }
+ 
++    // Paper start - zero-lambda ServerChunkCache createState fast-path
++    public static NaturalSpawner.SpawnState createState(
++        final int spawnableChunkCount,
++        final ServerLevel level,
++        final net.minecraft.server.level.ServerChunkCache chunkSource,
++        final LocalMobCapCalculator localMobCapCalculator,
++        final boolean countMobs
++    ) {
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level.getCurrentWorldData(); // Folia - region threading
++        Iterable<Entity> entities = worldData.getLoadedEntities(); // Folia - region threading
++        PotentialCalculator spawnPotential = new PotentialCalculator();
++        Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
++        final net.minecraft.world.attribute.EnvironmentAttributeSystem envAttrs = level.environmentAttributes();
++        final boolean countAllMobs = level.paperConfig().entities.spawning.countAllMobsForSpawning;
++        final boolean perPlayerMobSpawns = countMobs && level.paperConfig().entities.spawning.perPlayerMobSpawns;
++        final net.minecraft.server.level.ChunkMap chunkMap = perPlayerMobSpawns ? chunkSource.chunkMap : null;
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = perPlayerMobSpawns ? worldData.getNearbyPlayers() : null;
++
++        for (Entity entity : entities) {
++            if (!(entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence()))) {
++                final EntityType<?> entityType = entity.getType();
++                MobCategory category = entityType.getCategory();
++                if (category != MobCategory.MISC) {
++                    if (!countAllMobs &&
++                        !(entity.spawnReason == org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL ||
++                            entity.spawnReason == org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN)) {
++                        continue;
++                    }
++                    BlockPos pos = entity.blockPosition();
++                    final LevelChunk chunk = chunkSource.getChunkAtIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4);
++                    if (chunk != null) {
++                        if (envAttrs.paper$hasAnyMobSpawnCost(entityType)) {
++                            MobSpawnSettings naturalMobSpawns = envAttrs.paper$getNaturalMobSpawns(pos.getX(), pos.getY(), pos.getZ(), chunk);
++                            MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(entityType);
++                            if (mobSpawnCost != null) {
++                                spawnPotential.addCharge(pos, mobSpawnCost.charge());
++                            }
++                        }
++
++                        if (localMobCapCalculator != null && entity instanceof Mob) {
++                            localMobCapCalculator.addMob(chunk.getPos(), category);
++                        }
++
++                        mobCounts.addTo(category, 1);
++                        if (chunkMap != null) {
++                            chunkMap.updatePlayerMobTypeMap(entity, nearbyPlayers);
++                        }
++                    }
++                }
++            }
++        }
++
++        return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator);
++    }
++    // Paper end - zero-lambda ServerChunkCache createState fast-path
++
+     public static List<MobCategory> getFilteredSpawningCategories(
+         final NaturalSpawner.SpawnState state, final boolean spawnFriendlies, final boolean spawnEnemies, final boolean spawnPersistent, final ServerLevel level // CraftBukkit - add level/spawnFriendlies
+     ) {
+@@ -152,47 +217,97 @@ public final class NaturalSpawner {
+ 
+     public static void spawnForChunk(
+         final ServerLevel level, final LevelChunk chunk, final NaturalSpawner.SpawnState state, final List<MobCategory> spawningCategories
++    ) {
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level.getCurrentWorldData();
++        spawnForChunk(
++            level,
++            chunk,
++            state,
++            spawningCategories,
++            null,
++            worldData.getLocalPlayers(),
++            worldData.getNearbyPlayers(),
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get() == null
++        );
++    }
++
++    // Paper start - hoisted NearbyPlayers, limits, and localPlayers per spawning chunk
++    public static void spawnForChunk(
++        final ServerLevel level,
++        final LevelChunk chunk,
++        final NaturalSpawner.SpawnState state,
++        final List<MobCategory> spawningCategories,
++        final int @Nullable [] categoryLimits,
++        final List<net.minecraft.server.level.ServerPlayer> localPlayers,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers,
++        final boolean allowSpawnRangeFastPath
+     ) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("spawner");
+ 
+-        for (MobCategory mobCategory : spawningCategories) {
++        final boolean perPlayerMobSpawns = level.paperConfig().entities.spawning.perPlayerMobSpawns;
++        final ChunkPos chunkPos = chunk.getPos();
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk tracked = nearbyPlayers.getChunk(chunkPos);
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
++            (perPlayerMobSpawns && tracked != null)
++                ? tracked.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE)
++                : null;
++        if (perPlayerMobSpawns && (inRange == null || inRange.size() == 0)) {
++            profiler.pop();
++            return;
++        }
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers =
++            (allowSpawnRangeFastPath && tracked != null)
++                ? tracked.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE)
++                : null;
++        final net.minecraft.server.level.ChunkMap chunkMap = perPlayerMobSpawns ? level.getChunkSource().chunkMap : null;
++        final Consumer<Entity> trackEntity = perPlayerMobSpawns ? chunkMap::updatePlayerMobTypeMap : null;
++
++        for (int idx = 0, catLen = spawningCategories.size(); idx < catLen; idx++) {
++            final MobCategory mobCategory = spawningCategories.get(idx);
+             // Paper start - Optional per player mob spawns
+             final boolean canSpawn;
+             int maxSpawns = Integer.MAX_VALUE;
+-            if (level.paperConfig().entities.spawning.perPlayerMobSpawns) {
+-                // Copied from getFilteredSpawningCategories
+-                int limit = mobCategory.getMaxInstancesPerChunk();
+-                org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
+-                if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
+-                    limit = level.getWorld().getSpawnLimit(spawnCategory);
++            if (perPlayerMobSpawns) {
++                final int limit;
++                if (categoryLimits != null) {
++                    limit = categoryLimits[mobCategory.ordinal()];
++                } else {
++                    int l = mobCategory.getMaxInstancesPerChunk();
++                    org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
++                    if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
++                        l = level.getWorld().getSpawnLimit(spawnCategory);
++                    }
++                    limit = l;
+                 }
+ 
+                 // Apply per-player limit
+                 int minDiff = Integer.MAX_VALUE;
+-                final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
+-                    level.moonrise$getNearbyPlayers().getPlayers(chunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
+-                if (inRange != null) {
+-                    final net.minecraft.server.level.ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
+-                    for (int k = 0, len = inRange.size(); k < len; k++) {
+-                        minDiff = Math.min(limit - level.getChunkSource().chunkMap.getMobCountNear(backingSet[k], mobCategory), minDiff);
+-                    }
++                final net.minecraft.server.level.ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
++                for (int k = 0, len = inRange.size(); k < len; k++) {
++                    minDiff = Math.min(limit - chunkMap.getMobCountNear(backingSet[k], mobCategory), minDiff);
+                 }
+ 
+                 maxSpawns = (minDiff == Integer.MAX_VALUE) ? 0 : minDiff;
+                 canSpawn = maxSpawns > 0;
+             } else {
+-                canSpawn = state.canSpawnForCategoryLocal(mobCategory, chunk.getPos());
++                canSpawn = state.canSpawnForCategoryLocal(mobCategory, chunkPos);
+             }
+             if (canSpawn) {
+-                spawnCategoryForChunk(mobCategory, level, chunk, state::canSpawn, state::afterSpawn,
+-                    maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? level.getChunkSource().chunkMap::updatePlayerMobTypeMap : null);
++                BlockPos start = getRandomPosWithin(level, chunk);
++                if (start.getY() >= level.getMinY() + 1) {
++                    spawnCategoryForPositionInternal(
++                        mobCategory, level, chunk, start, state::canSpawn, state::afterSpawn,
++                        maxSpawns, trackEntity, localPlayers, spawnRangePlayers
++                    );
++                }
+                 // Paper end - Optional per player mob spawns
+             }
+         }
+ 
+         profiler.pop();
+     }
++    // Paper end - hoisted NearbyPlayers, limits, and localPlayers per spawning chunk
+ 
+     // Paper start - Add mobcaps commands
+     public static int globalLimitForCategory(final ServerLevel level, final MobCategory category, final int spawnableChunkCount) {
+@@ -257,11 +372,113 @@ public final class NaturalSpawner {
+         final @Nullable Consumer<Entity> trackEntity
+     ) {
+         // Paper end - Optional per player mob spawns
++        spawnCategoryForPositionInternal(
++            mobCategory, level, chunk, start, extraTest, spawnCallback, maxSpawns, trackEntity, null, null
++        );
++    }
++
++    // Paper start - same-chunk fast-path, neighbor cache, exact SPAWN_RANGE player bound, and chunk-hinted biome/structure lookup
++    public static double paper$findNearestNonSpectatorPlayerDistSqr(
++        final List<? extends Player> localPlayers,
++        final ca.spottedleaf.moonrise.common.list.@Nullable ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers,
++        final int chunkX,
++        final int chunkZ,
++        final int posX,
++        final int posY,
++        final int posZ,
++        final double xx,
++        final double zz
++    ) {
++        if (spawnRangePlayers != null) {
++            final int dChunk = Math.max(Math.abs((posX >> 4) - chunkX), Math.abs((posZ >> 4) - chunkZ));
++            final int safeChunks = ca.spottedleaf.moonrise.patches.chunk_tick_iteration.ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE - dChunk;
++            if (safeChunks > 0) {
++                final double safeDist = (double) (safeChunks << 4);
++                final double safeDistSq = safeDist * safeDist;
++                final net.minecraft.server.level.ServerPlayer[] raw = spawnRangePlayers.getRawDataUnchecked();
++                final int len = spawnRangePlayers.size();
++                double best = Double.POSITIVE_INFINITY;
++                boolean found = false;
++                for (int i = 0; i < len; i++) {
++                    final Player player = raw[i];
++                    if (!player.isSpectator()) {
++                        final double dist = player.distanceToSqr(xx, posY, zz);
++                        if (dist < best) {
++                            best = dist;
++                            found = true;
++                        }
++                    }
++                }
++                if (found && best < safeDistSq) {
++                    return best;
++                }
++            }
++        }
++
++        double best = -1.0;
++        for (int i = 0, len = localPlayers.size(); i < len; i++) {
++            final Player player = localPlayers.get(i);
++            if (!player.isSpectator()) {
++                final double dist = player.distanceToSqr(xx, posY, zz);
++                if (best == -1.0 || dist < best) {
++                    best = dist;
++                }
++            }
++        }
++        return best;
++    }
++
++    private static void spawnCategoryForPositionInternal(
++        final MobCategory mobCategory,
++        final ServerLevel level,
++        final ChunkAccess chunk,
++        final BlockPos start,
++        final NaturalSpawner.SpawnPredicate extraTest,
++        final NaturalSpawner.AfterSpawnCallback spawnCallback,
++        final int maxSpawns,
++        final @Nullable Consumer<Entity> trackEntity,
++        final @Nullable List<net.minecraft.server.level.ServerPlayer> providedLocalPlayers,
++        final ca.spottedleaf.moonrise.common.list.@Nullable ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers
++    ) {
+         StructureManager structureManager = level.structureManager();
+         ChunkGenerator generator = level.getChunkSource().getGenerator();
+         int yStart = start.getY();
+-        BlockState state = level.getBlockStateIfLoadedAndInBounds(start); // Paper - don't load chunks for mob spawn
++        final ChunkPos startChunkPos = chunk.getPos();
++        final int chunkX = startChunkPos.x();
++        final int chunkZ = startChunkPos.z();
++        final net.minecraft.world.level.border.WorldBorder worldBorder = level.getWorldBorder();
++        final BlockState state;
++        if ((start.getX() >> 4) == chunkX && (start.getZ() >> 4) == chunkZ) {
++            if (!worldBorder.isWithinBounds(start)) {
++                state = null;
++            } else if (level.getCurrentWorldData().captureTreeGeneration) {
++                state = level.getBlockStateIfLoaded(start);
++            } else if (level.isOutsideBuildHeight(yStart)) {
++                state = Blocks.VOID_AIR.defaultBlockState();
++            } else {
++                state = chunk.getBlockState(start);
++            }
++        } else {
++            state = level.getBlockStateIfLoadedAndInBounds(start); // Paper - don't load chunks for mob spawn
++        }
+         if (state != null && !state.isRedstoneConductor(chunk, start)) { // Paper - don't load chunks for mob spawn
++            final List<net.minecraft.server.level.ServerPlayer> localPlayers =
++                providedLocalPlayers != null ? providedLocalPlayers : level.getLocalPlayers();
++            final LevelData.RespawnData respawnData = level.getRespawnData();
++            final boolean checkRespawn = respawnData.dimension() == level.dimension();
++            final double respawnX = checkRespawn ? respawnData.pos().getX() + 0.5 : 0.0;
++            final double respawnDy = checkRespawn ? (respawnData.pos().getY() + 0.5) - yStart : 0.0;
++            final double respawnDySq = respawnDy * respawnDy;
++            final double respawnZ = checkRespawn ? respawnData.pos().getZ() + 0.5 : 0.0;
++            final boolean hasPreSpawnListeners =
++                com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length > 0;
++            final boolean startChunkOwned = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ);
++
++            int cachedNeighborX = Integer.MIN_VALUE;
++            int cachedNeighborZ = Integer.MIN_VALUE;
++            ChunkAccess cachedNeighborChunk = null;
++            boolean cachedNeighborValid = false;
++
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+             int clusterSize = 0;
+ 
+@@ -280,66 +497,104 @@ public final class NaturalSpawner {
+                     pos.set(x, yStart, z);
+                     double xx = x + 0.5;
+                     double zz = z + 0.5;
+-                    Player nearestPlayer = level.getNearestPlayer(xx, yStart, zz, -1.0, false);
+-                    if (nearestPlayer != null) {
+-                        double nearestPlayerDistanceSqr = nearestPlayer.distanceToSqr(xx, yStart, zz);
+-                        if (level.isLoadedAndInBounds(pos) && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // GoldLeaf - guard Folia region boundary random-walk
+-                            if (currentSpawnData == null) {
+-                                Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+-                                    level, structureManager, generator, mobCategory, level.random, pos
+-                                );
+-                                if (nextSpawnData.isEmpty()) {
+-                                    break;
+-                                }
++                    double nearestPlayerDistanceSqr = paper$findNearestNonSpectatorPlayerDistSqr(
++                        localPlayers, spawnRangePlayers, chunkX, chunkZ, x, yStart, z, xx, zz
++                    );
++                    if (nearestPlayerDistanceSqr > 576.0) {
++                        if (checkRespawn) {
++                            final double rdx = respawnX - xx;
++                            final double rdz = respawnZ - zz;
++                            if (rdx * rdx + respawnDySq + rdz * rdz < 576.0) {
++                                continue;
++                            }
++                        }
+ 
+-                                currentSpawnData = nextSpawnData.get();
+-                                max = currentSpawnData.count().sample(level.random);
++                        final int cx = x >> 4;
++                        final int cz = z >> 4;
++                        final ChunkAccess posChunk;
++                        if (cx == chunkX && cz == chunkZ) {
++                            if (!startChunkOwned || !worldBorder.isWithinBounds(pos)) {
++                                continue;
++                            }
++                            posChunk = chunk;
++                        } else {
++                            if (!worldBorder.isWithinBounds(pos)) {
++                                continue;
++                            }
++                            if (cx != cachedNeighborX || cz != cachedNeighborZ) {
++                                cachedNeighborX = cx;
++                                cachedNeighborZ = cz;
++                                cachedNeighborChunk = level.getChunkIfLoadedImmediately(cx, cz);
++                                cachedNeighborValid = cachedNeighborChunk != null
++                                    && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, cx, cz) // GoldLeaf - guard Folia region boundary random-walk
++                                    && level.canSpawnEntitiesInChunk(new ChunkPos(cx, cz));
+                             }
++                            if (!cachedNeighborValid) {
++                                continue;
++                            }
++                            posChunk = cachedNeighborChunk;
++                        }
+ 
+-                            // Paper start - PreCreatureSpawnEvent
+-                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr);
+-                            // Paper start - per player mob count backoff
+-                            if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
+-                                level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(pos.getX() >> 4, pos.getZ() >> 4, mobCategory);
++                        boolean sampledThisStep = false;
++                        if (currentSpawnData == null) {
++                            Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
++                                level, structureManager, generator, mobCategory, level.random, pos, posChunk
++                            );
++                            if (nextSpawnData.isEmpty()) {
++                                break;
+                             }
+-                            // Paper end - per player mob count backoff
+-                            if (doSpawning == PreSpawnStatus.ABORT) {
++
++                            currentSpawnData = nextSpawnData.get();
++                            max = currentSpawnData.count().sample(level.random);
++                            sampledThisStep = true;
++                        }
++
++                        // Paper start - PreCreatureSpawnEvent
++                        PreSpawnStatus doSpawning = isValidSpawnPostitionForType(
++                            level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr,
++                            posChunk, sampledThisStep && !hasPreSpawnListeners, hasPreSpawnListeners
++                        );
++                        // Paper start - per player mob count backoff
++                        if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
++                            level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(cx, cz, mobCategory);
++                        }
++                        // Paper end - per player mob count backoff
++                        if (doSpawning == PreSpawnStatus.ABORT) {
++                            return;
++                        }
++                        if (doSpawning == PreSpawnStatus.SUCCESS
++                        // Paper end - PreCreatureSpawnEvent
++                            && extraTest.test(currentSpawnData.type(), level, pos, posChunk)) {
++                            Mob mob = getMobForSpawn(level, currentSpawnData.type());
++                            if (mob == null) {
+                                 return;
+                             }
+-                            if (doSpawning == PreSpawnStatus.SUCCESS
+-                            // Paper end - PreCreatureSpawnEvent
+-                                && extraTest.test(currentSpawnData.type(), level, pos, chunk)) {
+-                                Mob mob = getMobForSpawn(level, currentSpawnData.type());
+-                                if (mob == null) {
+-                                    return;
+-                                }
+ 
+-                                mob.snapTo(xx, yStart, zz, level.random.nextFloat() * 360.0F, 0.0F);
+-                                if (isValidPositionForMob(level, mob, nearestPlayerDistanceSqr)) {
+-                                    groupData = mob.finalizeSpawn(
+-                                        level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.NATURAL, groupData
+-                                    );
+-                                    // CraftBukkit start
+-                                    // SPIGOT-7045: Give ocelot babies back their special spawn reason. Note: This is the only modification required as ocelots count as monsters which means they only spawn during normal chunk ticking and do not spawn during chunk generation as starter mobs.
+-                                    level.addFreshEntityWithPassengers(mob, (mob instanceof net.minecraft.world.entity.animal.feline.Ocelot && !((org.bukkit.entity.Ageable) mob.getBukkitEntity()).isAdult()) ? org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.OCELOT_BABY : org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
+-                                    if (!mob.isRemoved()) {
+-                                        clusterSize++;
+-                                        groupSize++;
+-                                        spawnCallback.run(mob, chunk);
+-                                        // Paper start - Optional per player mob spawns
+-                                        if (trackEntity != null) {
+-                                            trackEntity.accept(mob);
+-                                        }
+-                                        // Paper end - Optional per player mob spawns
+-                                    }
+-                                    // CraftBukkit end
+-                                    if (clusterSize >= maxSpawns || clusterSize >= mob.getMaxSpawnClusterSize()) { // Paper - Optional per player mob spawns
+-                                        return;
++                            mob.snapTo(xx, yStart, zz, level.random.nextFloat() * 360.0F, 0.0F);
++                            if (isValidPositionForMob(level, mob, nearestPlayerDistanceSqr)) {
++                                groupData = mob.finalizeSpawn(
++                                    level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.NATURAL, groupData
++                                );
++                                // CraftBukkit start
++                                // SPIGOT-7045: Give ocelot babies back their special spawn reason. Note: This is the only modification required as ocelots count as monsters which means they only spawn during normal chunk ticking and do not spawn during chunk generation as starter mobs.
++                                level.addFreshEntityWithPassengers(mob, (mob instanceof net.minecraft.world.entity.animal.feline.Ocelot && !((org.bukkit.entity.Ageable) mob.getBukkitEntity()).isAdult()) ? org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.OCELOT_BABY : org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
++                                if (!mob.isRemoved()) {
++                                    clusterSize++;
++                                    groupSize++;
++                                    spawnCallback.run(mob, posChunk);
++                                    // Paper start - Optional per player mob spawns
++                                    if (trackEntity != null) {
++                                        trackEntity.accept(mob);
+                                     }
++                                    // Paper end - Optional per player mob spawns
++                                }
++                                // CraftBukkit end
++                                if (clusterSize >= maxSpawns || clusterSize >= mob.getMaxSpawnClusterSize()) { // Paper - Optional per player mob spawns
++                                    return;
++                                }
+ 
+-                                    if (mob.isMaxGroupSizeReached(groupSize)) {
+-                                        break;
+-                                    }
++                                if (mob.isMaxGroupSizeReached(groupSize)) {
++                                    break;
+                                 }
+                             }
+                         }
+@@ -348,6 +603,7 @@ public final class NaturalSpawner {
+             }
+         }
+     }
++    // Paper end - same-chunk fast-path, neighbor cache, exact SPAWN_RANGE player bound, and chunk-hinted biome/structure lookup
+ 
+     private static boolean isRightDistanceToPlayerAndSpawnPoint(
+         final ServerLevel level, final ChunkAccess chunk, final BlockPos.MutableBlockPos pos, final double nearestPlayerDistanceSqr
+@@ -381,25 +637,30 @@ public final class NaturalSpawner {
+         final ChunkGenerator generator,
+         final MobSpawnSettings.SpawnerData currentSpawnData,
+         final BlockPos.MutableBlockPos pos,
+-        final double nearestPlayerDistanceSqr
++        final double nearestPlayerDistanceSqr,
++        final @Nullable ChunkAccess posChunk,
++        final boolean skipCanSpawnMobAt,
++        final boolean hasPreSpawnListeners
+     ) {
+         // Paper start - PreCreatureSpawnEvent
+         EntityType<?> type = currentSpawnData.type();
+-        com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
+-                org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
+-                org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
+-        );
+-        if (!event.callEvent()) {
+-            if (event.shouldAbortSpawn()) {
+-                return PreSpawnStatus.ABORT;
++        if (hasPreSpawnListeners) {
++            com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
++                    org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
++                    org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
++            );
++            if (!event.callEvent()) {
++                if (event.shouldAbortSpawn()) {
++                    return PreSpawnStatus.ABORT;
++                }
++                return PreSpawnStatus.CANCELLED;
+             }
+-            return PreSpawnStatus.CANCELLED;
+         }
+         final boolean success = type.getCategory() != MobCategory.MISC
+         // Paper end - PreCreatureSpawnEvent
+             && (type.canSpawnFarFromPlayer() || !(nearestPlayerDistanceSqr > type.getCategory().getDespawnDistance() * type.getCategory().getDespawnDistance()))
+             && type.canSummon()
+-            && canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)
++            && (skipCanSpawnMobAt || canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos, posChunk))
+             && SpawnPlacements.isSpawnPositionOk(type, level, pos)
+             && SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, pos, level.random)
+             && level.noCollision(type.getSpawnAABB(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5));
+@@ -436,12 +697,16 @@ public final class NaturalSpawner {
+         final ChunkGenerator generator,
+         final MobCategory mobCategory,
+         final RandomSource random,
+-        final BlockPos pos
++        final BlockPos pos,
++        final @Nullable ChunkAccess posChunk
+     ) {
+-        Holder<Biome> biome = level.getBiome(pos);
+-        return mobCategory == MobCategory.WATER_AMBIENT && biome.is(BiomeTags.REDUCED_WATER_AMBIENT_SPAWNS) && random.nextFloat() < 0.98F
+-            ? Optional.empty()
+-            : mobsAt(level, structureManager, generator, mobCategory, pos).getRandom(random);
++        if (mobCategory == MobCategory.WATER_AMBIENT) {
++            Holder<Biome> biome = level.getBiomeManager().getBiome(pos.getX(), pos.getY(), pos.getZ(), posChunk);
++            if (biome.is(BiomeTags.REDUCED_WATER_AMBIENT_SPAWNS) && random.nextFloat() < 0.98F) {
++                return Optional.empty();
++            }
++        }
++        return mobsAt(level, structureManager, generator, mobCategory, pos, posChunk).getRandom(random);
+     }
+ 
+     private static boolean canSpawnMobAt(
+@@ -450,28 +715,56 @@ public final class NaturalSpawner {
+         final ChunkGenerator generator,
+         final MobCategory mobCategory,
+         final MobSpawnSettings.SpawnerData spawnerData,
+-        final BlockPos pos
++        final BlockPos pos,
++        final @Nullable ChunkAccess posChunk
+     ) {
+-        return mobsAt(level, structureManager, generator, mobCategory, pos).contains(spawnerData);
++        return mobsAt(level, structureManager, generator, mobCategory, pos, posChunk).contains(spawnerData);
+     }
+ 
+     private static WeightedList<MobSpawnSettings.SpawnerData> mobsAt(
+-        final ServerLevel level, final StructureManager structureManager, final ChunkGenerator generator, final MobCategory mobCategory, final BlockPos pos
++        final ServerLevel level,
++        final StructureManager structureManager,
++        final ChunkGenerator generator,
++        final MobCategory mobCategory,
++        final BlockPos pos,
++        final @Nullable ChunkAccess posChunk
+     ) {
+-        return isInNetherFortressBounds(pos, level, mobCategory, structureManager)
++        return isInNetherFortressBounds(pos, level, mobCategory, structureManager, posChunk)
+             ? NetherFortressStructure.FORTRESS_ENEMIES
+-            : generator.getMobsAt(level, structureManager, mobCategory, pos);
++            : generator.getMobsAt(level, structureManager, mobCategory, pos, posChunk);
+     }
+ 
+     public static boolean isInNetherFortressBounds(
+         final BlockPos pos, final ServerLevel level, final MobCategory category, final StructureManager structureManager
+     ) {
+-        if (category == MobCategory.MONSTER && level.getBlockState(pos.below()).is(Blocks.NETHER_BRICKS)) {
+-            Structure fortress = structureManager.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(BuiltinStructures.FORTRESS);
+-            return fortress != null && structureManager.getStructureAt(pos, fortress).isValid();
+-        } else {
+-            return false;
++        return isInNetherFortressBounds(pos, level, category, structureManager, null);
++    }
++
++    private static boolean isInNetherFortressBounds(
++        final BlockPos pos,
++        final ServerLevel level,
++        final MobCategory category,
++        final StructureManager structureManager,
++        final @Nullable ChunkAccess posChunk
++    ) {
++        if (category == MobCategory.MONSTER) {
++            final int belowY = pos.getY() - 1;
++            final BlockState belowState;
++            if (posChunk != null
++                && (pos.getX() >> 4) == posChunk.getPos().x()
++                && (pos.getZ() >> 4) == posChunk.getPos().z()
++                && !level.isOutsideBuildHeight(belowY)
++                && !level.getCurrentWorldData().captureTreeGeneration) {
++                belowState = posChunk.getBlockState(pos.getX(), belowY, pos.getZ());
++            } else {
++                belowState = level.getBlockState(pos.below());
++            }
++            if (belowState.is(Blocks.NETHER_BRICKS)) {
++                Structure fortress = structureManager.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(BuiltinStructures.FORTRESS);
++                return fortress != null && structureManager.getStructureAt(pos, fortress).isValid();
++            }
+         }
++        return false;
+     }
+ 
+     private static BlockPos getRandomPosWithin(final Level level, final LevelChunk chunk) {
+@@ -634,7 +927,12 @@ public final class NaturalSpawner {
+         private boolean canSpawn(final EntityType<?> type, final Level level, final BlockPos testPos, final ChunkAccess chunk) {
+             this.lastCheckedPos = testPos;
+             this.lastCheckedType = type;
+-            MobSpawnSettings naturalMobSpawns = level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, testPos);
++            final net.minecraft.world.attribute.EnvironmentAttributeSystem envAttrs = level.environmentAttributes();
++            if (!envAttrs.paper$hasAnyMobSpawnCost(type)) {
++                this.lastCharge = 0.0;
++                return true;
++            }
++            MobSpawnSettings naturalMobSpawns = envAttrs.paper$getNaturalMobSpawns(testPos.getX(), testPos.getY(), testPos.getZ(), chunk);
+             MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(type);
+             if (mobSpawnCost == null) {
+                 this.lastCharge = 0.0;
+@@ -654,16 +952,23 @@ public final class NaturalSpawner {
+             if (pos.equals(this.lastCheckedPos) && type == this.lastCheckedType) {
+                 charge = this.lastCharge;
+             } else {
+-                MobSpawnSettings naturalMobSpawns = mob.level().environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
+-                MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(type);
+-                if (mobSpawnCost != null) {
+-                    charge = mobSpawnCost.charge();
+-                } else {
++                final net.minecraft.world.attribute.EnvironmentAttributeSystem envAttrs = mob.level().environmentAttributes();
++                if (!envAttrs.paper$hasAnyMobSpawnCost(type)) {
+                     charge = 0.0;
++                } else {
++                    MobSpawnSettings naturalMobSpawns = envAttrs.paper$getNaturalMobSpawns(pos.getX(), pos.getY(), pos.getZ(), chunk);
++                    MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(type);
++                    if (mobSpawnCost != null) {
++                        charge = mobSpawnCost.charge();
++                    } else {
++                        charge = 0.0;
++                    }
+                 }
+             }
+ 
+-            this.spawnPotential.addCharge(pos, charge);
++            if (charge != 0.0) {
++                this.spawnPotential.addCharge(pos, charge);
++            }
+             MobCategory category = type.getCategory();
+             this.mobCategoryCounts.addTo(category, 1);
+             if (this.localMobCapCalculator != null) this.localMobCapCalculator.addMob(ChunkPos.containing(pos), category); // Paper - Optional per player mob spawns
+diff --git a/net/minecraft/world/level/biome/BiomeManager.java b/net/minecraft/world/level/biome/BiomeManager.java
+index edb8347ac60b8fa6cc472381f1b2d52e774cdfde..1ce595f72d89c8a88ec444ffd7908bea438bf341 100644
+--- a/net/minecraft/world/level/biome/BiomeManager.java
++++ b/net/minecraft/world/level/biome/BiomeManager.java
+@@ -43,6 +43,16 @@ public class BiomeManager {
+     }
+ 
+     public Holder<Biome> getBiome(final int x, final int y, final int z) {
++        return this.getBiome(x, y, z, null);
++    }
++
++    // Paper start - chunk-hinted Voronoi biome lookup
++    public Holder<Biome> getBiome(
++        final int x,
++        final int y,
++        final int z,
++        final net.minecraft.world.level.chunk.@org.jspecify.annotations.Nullable ChunkAccess hintChunk
++    ) {
+         int absX = x - 2;
+         int absY = y - 2;
+         int absZ = z - 2;
+@@ -75,8 +85,15 @@ public class BiomeManager {
+         int biomeX = (minI & 4) == 0 ? parentX : parentX + 1;
+         int biomeY = (minI & 2) == 0 ? parentY : parentY + 1;
+         int biomeZ = (minI & 1) == 0 ? parentZ : parentZ + 1;
++        if (hintChunk != null
++            && this.noiseBiomeSource instanceof net.minecraft.world.level.Level
++            && (biomeX >> 2) == hintChunk.getPos().x()
++            && (biomeZ >> 2) == hintChunk.getPos().z()) {
++            return hintChunk.getNoiseBiome(biomeX, biomeY, biomeZ);
++        }
+         return this.noiseBiomeSource.getNoiseBiome(biomeX, biomeY, biomeZ);
+     }
++    // Paper end - chunk-hinted Voronoi biome lookup
+ 
+     public Holder<Biome> getNoiseBiomeAtPosition(final double x, final double y, final double z) {
+         int quartX = QuartPos.fromBlock(Mth.floor(x));
+diff --git a/net/minecraft/world/level/chunk/ChunkGenerator.java b/net/minecraft/world/level/chunk/ChunkGenerator.java
+index 64dcd39cf11b5f22d697e6065ec712d2a8c611aa..1638f88b610f03a27d5eb078a99bbec0540b1bae 100644
+--- a/net/minecraft/world/level/chunk/ChunkGenerator.java
++++ b/net/minecraft/world/level/chunk/ChunkGenerator.java
+@@ -93,6 +93,7 @@ public abstract class ChunkGenerator {
+     protected final BiomeSource biomeSource;
+     private final Supplier<List<FeatureSorter.StepFeatureData>> featuresPerStep;
+     public final Function<Holder<Biome>, BiomeGenerationSettings> generationSettingsGetter;
++    private final boolean paper$customGetMobsAt; // Paper - detect subclass getMobsAt overrides once
+     // GoldLeaf start - Wave 4 cached structuresByStep & per-biome sorted feature indices for zero-alloc addVanillaDecorations
+     private volatile @Nullable Registry<Structure> cachedStructuresRegistry;
+     private volatile List<Structure> @Nullable [] cachedStructuresByStep;
+@@ -106,6 +107,18 @@ public abstract class ChunkGenerator {
+     public ChunkGenerator(final BiomeSource biomeSource, final Function<Holder<Biome>, BiomeGenerationSettings> generationSettingsGetter) {
+         this.biomeSource = biomeSource;
+         this.generationSettingsGetter = generationSettingsGetter;
++        boolean customMobsAt = false;
++        try {
++            customMobsAt = this.getClass().getMethod(
++                "getMobsAt",
++                Level.class,
++                StructureManager.class,
++                MobCategory.class,
++                BlockPos.class
++            ).getDeclaringClass() != ChunkGenerator.class;
++        } catch (final NoSuchMethodException ignored) {
++        }
++        this.paper$customGetMobsAt = customMobsAt;
+         this.featuresPerStep = Suppliers.memoize(
+             () -> FeatureSorter.buildFeaturesPerStep(List.copyOf(biomeSource.possibleBiomes()), b -> generationSettingsGetter.apply(b).features(), true)
+         );
+@@ -798,29 +811,63 @@ public abstract class ChunkGenerator {
+     public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(
+         final Level level, final StructureManager structureManager, final MobCategory mobCategory, final BlockPos pos
+     ) {
+-        Map<Structure, LongSet> structures = structureManager.getAllStructuresAt(pos);
+-
+-        for (Entry<Structure, LongSet> entry : structures.entrySet()) {
+-            Structure structure = entry.getKey();
+-            StructureSpawnOverride override = structure.spawnOverrides().get(mobCategory);
+-            if (override != null) {
+-                MutableBoolean inOverrideBox = new MutableBoolean(false);
+-                Predicate<StructureStart> check = override.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE
+-                    ? start -> structureManager.structureHasPieceAt(pos, start)
+-                    : start -> start.getBoundingBox().isInside(pos);
+-                structureManager.fillStartsForStructure(structure, entry.getValue(), start -> {
+-                    if (inOverrideBox.isFalse() && check.test(start)) {
+-                        inOverrideBox.setTrue();
++        return this.getMobsAtInternal(level, structureManager, mobCategory, pos, null);
++    }
++
++    // Paper start - chunk-hinted structure and biome spawn lookup
++    public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(
++        final Level level,
++        final StructureManager structureManager,
++        final MobCategory mobCategory,
++        final BlockPos pos,
++        final @Nullable ChunkAccess hintChunk
++    ) {
++        if (this.paper$customGetMobsAt) {
++            return this.getMobsAt(level, structureManager, mobCategory, pos);
++        }
++        return this.getMobsAtInternal(level, structureManager, mobCategory, pos, hintChunk);
++    }
++
++    private WeightedList<MobSpawnSettings.SpawnerData> getMobsAtInternal(
++        final Level level,
++        final StructureManager structureManager,
++        final MobCategory mobCategory,
++        final BlockPos pos,
++        final @Nullable ChunkAccess hintChunk
++    ) {
++        final Map<Structure, LongSet> structures;
++        if (hintChunk != null && (pos.getX() >> 4) == hintChunk.getPos().x() && (pos.getZ() >> 4) == hintChunk.getPos().z()) {
++            structures = hintChunk.getAllReferences();
++        } else {
++            structures = structureManager.getAllStructuresAt(pos);
++        }
++
++        if (!structures.isEmpty()) {
++            for (Entry<Structure, LongSet> entry : structures.entrySet()) {
++                Structure structure = entry.getKey();
++                StructureSpawnOverride override = structure.spawnOverrides().get(mobCategory);
++                if (override != null) {
++                    MutableBoolean inOverrideBox = new MutableBoolean(false);
++                    Predicate<StructureStart> check = override.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE
++                        ? start -> structureManager.structureHasPieceAt(pos, start)
++                        : start -> start.getBoundingBox().isInside(pos);
++                    structureManager.fillStartsForStructure(structure, entry.getValue(), start -> {
++                        if (inOverrideBox.isFalse() && check.test(start)) {
++                            inOverrideBox.setTrue();
++                        }
++                    });
++                    if (inOverrideBox.isTrue()) {
++                        return override.spawns();
+                     }
+-                });
+-                if (inOverrideBox.isTrue()) {
+-                    return override.spawns();
+                 }
+             }
+         }
+ 
+-        return level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos).getMobsToSpawn(mobCategory);
++        return level.environmentAttributes()
++            .paper$getNaturalMobSpawns(pos.getX(), pos.getY(), pos.getZ(), hintChunk)
++            .getMobsToSpawn(mobCategory);
+     }
++    // Paper end - chunk-hinted structure and biome spawn lookup
+ 
+     public void createStructures(
+         final RegistryAccess registryAccess,

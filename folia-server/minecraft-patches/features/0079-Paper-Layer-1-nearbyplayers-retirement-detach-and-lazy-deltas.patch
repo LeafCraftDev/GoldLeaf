@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:58:00 -0600
+Subject: [PATCH] Paper-Layer-1: NearbyPlayers retirement detach and lazy delta arrays
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 579a8a202..339d4cf12 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -198,6 +198,39 @@ public final class NearbyPlayers {
+         this.goldleaf$clearDirtyViewerDeltas();
+     }
+ 
++    /**
++     * Detaches all remaining {@link TrackedChunk} back-references and clears internal maps when a
++     * region's {@code RegionizedWorldData} is merged, split, pooled, or retired ({@code S-002}).
++     *
++     * <p>Avoids invoking per-player removal callbacks (no-op in Folia) so retirement runs in
++     * {@code O(byChunk.size())} without per-player area-box scans, preventing stale cached
++     * {@code TrackedChunk} references on demoted chunks or dormant entities from pinning dead
++     * {@code NearbyPlayers} graphs in Old Gen.</p>
++     */
++    public void goldleaf$detachAllForRetirement(final boolean trimTables) {
++        if (!this.byChunk.isEmpty()) {
++            for (final TrackedChunk chunk : this.byChunk.values()) {
++                chunk.goldleaf$clearViewerDeltas();
++                chunk.goldleaf$detachOwner();
++            }
++            this.byChunk.clear();
++        }
++        this.players.clear();
++        for (int i = 0; i < this.directByChunk.length; ++i) {
++            final Long2ReferenceOpenHashMap<ReferenceList<ServerPlayer>> map = this.directByChunk[i];
++            if (!map.isEmpty()) {
++                map.clear();
++            }
++            if (trimTables) {
++                map.trim(64);
++            }
++        }
++        if (trimTables) {
++            this.byChunk.trim(64);
++        }
++        this.goldleaf$dirtyDeltaChunks.clear();
++    }
++
+     public void tickPlayer(final ServerPlayer player) {
+         final TrackedPlayer[] players = this.players.get(player);
+         if (players == null) {
+@@ -278,6 +311,10 @@ public final class NearbyPlayers {
+         // Release strong back-reference to owning NearbyPlayers once removed so stale cached TrackedChunk refs cannot pin dead region maps (S-002).
+         void goldleaf$detachOwner() {
+             this.nearbyPlayers = null;
++            this.goldleaf$deltaPlayers = null;
++            this.goldleaf$deltaOps = null;
++            this.goldleaf$deltaCount = 0;
++            this.goldleaf$deltaDirtyQueued = false;
+         }
+         // GoldLeaf end - direct TrackedChunk liveness & tick-stamped storm flag
+         // GoldLeaf end - per-chunk cached isChunkTracked bitset (zero ServerPlayer refs, S-001, S-002, F-001)
+@@ -328,13 +365,14 @@ public final class NearbyPlayers {
+         }
+         // GoldLeaf end - per-chunk cached isChunkTracked accessors (S-001, S-002, F-001)
+ 
+-        // GoldLeaf start - bounded per-tick VIEW_DISTANCE enter/leave delta log for O(delta_P) tracker updates (S-001, S-002)
++        // GoldLeaf start - lazy bounded per-tick VIEW_DISTANCE enter/leave delta log for O(delta_P) tracker updates (S-001, S-002)
+         public static final int GOLDLEAF_MAX_VIEWER_DELTAS = 32;
+         public static final byte GOLDLEAF_DELTA_ENTER = 1;
+         public static final byte GOLDLEAF_DELTA_LEAVE = 2;
++        private static final byte[] EMPTY_DELTA_OPS = new byte[0];
+ 
+-        private final ServerPlayer[] goldleaf$deltaPlayers = new ServerPlayer[GOLDLEAF_MAX_VIEWER_DELTAS];
+-        private final byte[] goldleaf$deltaOps = new byte[GOLDLEAF_MAX_VIEWER_DELTAS];
++        private ServerPlayer @org.jspecify.annotations.Nullable [] goldleaf$deltaPlayers;
++        private byte @org.jspecify.annotations.Nullable [] goldleaf$deltaOps;
+         private long goldleaf$viewDistanceUpdateCount;
+         private long goldleaf$viewDistanceLeaveCount;
+         private int goldleaf$deltaCount;
+@@ -353,7 +391,9 @@ public final class NearbyPlayers {
+         public boolean goldleaf$canApplyDeltaFrom(final long verifiedViewUpdate) {
+             return !this.goldleaf$deltaOverflowed
+                 && this.goldleaf$deltaCount > 0
+-                && this.goldleaf$deltaBaseUpdate == verifiedViewUpdate;
++                && this.goldleaf$deltaBaseUpdate == verifiedViewUpdate
++                && this.goldleaf$deltaPlayers != null
++                && this.goldleaf$deltaOps != null;
+         }
+ 
+         public int goldleaf$getDeltaCount() {
+@@ -365,35 +405,50 @@ public final class NearbyPlayers {
+         }
+ 
+         public ServerPlayer[] goldleaf$getDeltaPlayersRaw() {
+-            return this.goldleaf$deltaPlayers;
++            final ServerPlayer[] arr = this.goldleaf$deltaPlayers;
++            return arr != null ? arr : EMPTY_PLAYERS_ARRAY;
+         }
+ 
+         public byte[] goldleaf$getDeltaOpsRaw() {
+-            return this.goldleaf$deltaOps;
++            final byte[] arr = this.goldleaf$deltaOps;
++            return arr != null ? arr : EMPTY_DELTA_OPS;
+         }
+ 
+         private void goldleaf$recordViewDelta(final ServerPlayer player, final byte op, final long prevUpdateCount) {
+             if (!this.goldleaf$deltaDirtyQueued) {
+                 this.goldleaf$deltaDirtyQueued = true;
+                 this.goldleaf$deltaBaseUpdate = prevUpdateCount;
+-                this.nearbyPlayers.goldleaf$trackDirtyDeltaChunk(this);
++                final NearbyPlayers owner = this.nearbyPlayers;
++                if (owner != null) {
++                    owner.goldleaf$trackDirtyDeltaChunk(this);
++                }
+             }
+             if (this.goldleaf$deltaOverflowed) {
+                 return;
+             }
+             if (this.goldleaf$deltaCount < GOLDLEAF_MAX_VIEWER_DELTAS) {
++                ServerPlayer[] playersArr = this.goldleaf$deltaPlayers;
++                byte[] opsArr = this.goldleaf$deltaOps;
++                if (playersArr == null) {
++                    playersArr = new ServerPlayer[GOLDLEAF_MAX_VIEWER_DELTAS];
++                    opsArr = new byte[GOLDLEAF_MAX_VIEWER_DELTAS];
++                    this.goldleaf$deltaPlayers = playersArr;
++                    this.goldleaf$deltaOps = opsArr;
++                }
+                 final int idx = this.goldleaf$deltaCount++;
+-                this.goldleaf$deltaPlayers[idx] = player;
+-                this.goldleaf$deltaOps[idx] = op;
++                playersArr[idx] = player;
++                opsArr[idx] = op;
+             } else {
+                 this.goldleaf$deltaOverflowed = true;
+-                java.util.Arrays.fill(this.goldleaf$deltaPlayers, 0, this.goldleaf$deltaCount, null);
++                if (this.goldleaf$deltaPlayers != null) {
++                    java.util.Arrays.fill(this.goldleaf$deltaPlayers, 0, this.goldleaf$deltaCount, null);
++                }
+                 this.goldleaf$deltaCount = 0;
+             }
+         }
+ 
+         public void goldleaf$clearViewerDeltas() {
+-            if (this.goldleaf$deltaCount > 0) {
++            if (this.goldleaf$deltaCount > 0 && this.goldleaf$deltaPlayers != null) {
+                 java.util.Arrays.fill(this.goldleaf$deltaPlayers, 0, this.goldleaf$deltaCount, null);
+                 this.goldleaf$deltaCount = 0;
+             }
+@@ -401,7 +456,7 @@ public final class NearbyPlayers {
+             this.goldleaf$deltaBaseUpdate = Long.MIN_VALUE;
+             this.goldleaf$deltaDirtyQueued = false;
+         }
+-        // GoldLeaf end - bounded per-tick VIEW_DISTANCE enter/leave delta log
++        // GoldLeaf end - lazy bounded per-tick VIEW_DISTANCE enter/leave delta log
+ 
+         public boolean isEmpty() {
+             return this.nonEmptyLists == 0;
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 1a5618c05..9e5054d05 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -174,6 +174,7 @@ public final class RegionizedWorldData {
+             // Paper start - RegionLocal dense-slot extension table merge (goldleaf-ADR-046, REGION-01)
+             io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onMerge(from, into, fromTickOffset, fromRedstoneTimeOffset);
+             // Paper end - RegionLocal dense-slot extension table merge
++            from.nearbyPlayers.goldleaf$detachAllForRetirement(false); // Paper - release dead NearbyPlayers graph on merge (S-002)
+         }
+ 
+         private static @Nullable RegionizedWorldData resolveSplitTarget(
+@@ -403,6 +404,7 @@ public final class RegionizedWorldData {
+             // Paper start - RegionLocal dense-slot extension table split (goldleaf-ADR-046, REGION-01)
+             io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onSplit(from, chunkToRegionShift, regionToData, dataSet);
+             // Paper end - RegionLocal dense-slot extension table split
++            from.nearbyPlayers.goldleaf$detachAllForRetirement(false); // Paper - release dead NearbyPlayers graph on split (S-002)
+         }
+     };
+ 
+@@ -649,6 +651,7 @@ public final class RegionizedWorldData {
+         this.wireHandler = null;
+         this.turbo = null;
+         this.attributeSamplers = null;
++        this.nearbyPlayers.goldleaf$detachAllForRetirement(true); // Paper - detach & trim pooled shell maps (S-002)
+         io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onReset(this);
+     }
+ 
+@@ -660,6 +663,7 @@ public final class RegionizedWorldData {
+         this.explosionDensityCache = null;
+         this.pathTypesByPosCache = null;
+         this.attributeSamplers = null;
++        this.nearbyPlayers.goldleaf$detachAllForRetirement(false); // Paper - detach retired NearbyPlayers graph (S-002)
+         io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onDestroy(this);
+     }
+ 

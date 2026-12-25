@@ -1,0 +1,2755 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:10:00 -0600
+Subject: [PATCH] GoldLeaf: GLF-11 Tier 2 region-safe builder, technical, and
+ tick commands
+
+
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 613d03ac45323e1875ec0124a7b20ed1a4bb228f..264a27a7d62728492171612ca8fd54714b69152f 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -42,6 +42,20 @@ public final class TickRegionScheduler {
+ 
+     public static final int TICK_RATE = 20;
+     public static final long TIME_BETWEEN_TICKS = 1_000_000_000L / TICK_RATE; // ns
++
++    // GoldLeaf start - GLF-11 dynamic volatile tick interval & current handle lookup (REQ-GL-COMPAT-010)
++    public static long currentNanosPerTick() {
++        return io.papermc.paper.spi.PaperCommandContinuationSpi.currentNanosPerTick();
++    }
++
++    public static RegionScheduleHandle getCurrentRegionHandle() {
++        final Thread currThread = Thread.currentThread();
++        if (currThread instanceof TickThreadRunner runner && runner.currentTickingTask instanceof RegionScheduleHandle handle) {
++            return handle;
++        }
++        return null;
++    }
++    // GoldLeaf end
+     // Paper start - bounded short-slice intermediate task preemption budget (500 us)
+     public static final long SHORT_TASK_SLICE_NANOS = TimeUnit.MICROSECONDS.toNanos(500L);
+     // Paper end - bounded short-slice intermediate task preemption budget (500 us)
+@@ -355,6 +369,11 @@ public final class TickRegionScheduler {
+ 
+         public final TickRegions.TickRegionData region;
+         private final AtomicBoolean cancelled = new AtomicBoolean();
++        private boolean goldleaf$runsSimThisTick = true; // GoldLeaf - GLF-11 per-tick /tick freeze/step latch
++
++        public final boolean goldleaf$runsSimulationThisTick() {
++            return this.goldleaf$runsSimThisTick;
++        }
+ 
+         protected final Schedule tickSchedule;
+ 
+@@ -482,8 +501,9 @@ public final class TickRegionScheduler {
+             final long cpuStart = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getCurrentThreadCpuTime() : 0L;
+             final long tickStart = System.nanoTime();
+ 
++            final long tickInterval = TickRegionScheduler.currentNanosPerTick(); // GoldLeaf - GLF-11 dynamic /tick rate
+             // use max(), don't assume that tickStart >= scheduledStart
+-            final long tickCount = Math.max(1L, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
++            final long tickCount = Math.max(1L, this.tickSchedule.getPeriodsAhead(tickInterval, tickStart));
+ 
+             if (!this.tryMarkTicking()) {
+                 if (!this.cancelled.get()) {
+@@ -502,12 +522,16 @@ public final class TickRegionScheduler {
+             if (this.region != null) {
+                 TickRegionScheduler.setTickingRegion(this.region.region);
+             }
++            // GoldLeaf start - GLF-11 latch per-tick simulation run flag once per region tick (REQ-GL-COMPAT-010)
++            this.goldleaf$runsSimThisTick = this.region == null
++                || io.papermc.paper.spi.PaperCommandContinuationSpi.shouldRegionRunSimulationTick(this.region.id);
++            // GoldLeaf end
+             this.incrementTickCount();
+             final long lastTickStart = this.lastTickStart;
+             this.lastTickStart = tickStart;
+ 
+             final long scheduledStart = this.getScheduledStart();
+-            final long scheduledEnd = scheduledStart + TIME_BETWEEN_TICKS;
++            final long scheduledEnd = scheduledStart + tickInterval;
+ 
+             final long intermediateTaskTime;
+             final long intermediateTaskTimeCPU;
+@@ -547,8 +571,15 @@ public final class TickRegionScheduler {
+                 // in order to ensure all regions get their chance at scheduling, we have to ensure that regions
+                 // that exceed the max tick time are not always prioritised over everything else. Thus, we use the greatest
+                 // of the current time and "ideal" next tick start.
+-                this.tickSchedule.advanceBy(tickCount, TIME_BETWEEN_TICKS);
+-                this.setScheduledStart(TimeUtil.getGreatestTime(tickEnd, this.tickSchedule.getDeadline(TIME_BETWEEN_TICKS)));
++                final long nextTickInterval = TickRegionScheduler.currentNanosPerTick(); // GoldLeaf - GLF-11
++                this.tickSchedule.advanceBy(tickCount, nextTickInterval);
++                final boolean sprintingRegion = this.region != null
++                    && io.papermc.paper.spi.PaperCommandContinuationSpi.shouldRegionSprint(this.region.id);
++                this.setScheduledStart(
++                    sprintingRegion
++                        ? tickEnd
++                        : TimeUtil.getGreatestTime(tickEnd, this.tickSchedule.getDeadline(nextTickInterval))
++                );
+ 
+                 final TickTime time = new TickTime(
+                     lastTickStart, scheduledStart, tickStart, cpuStart, tickEnd, cpuEnd,
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index 455f1c674aca4f403d523cf94aef78e6724dc846..4eac27a5ca8c842d759851115177918244189cb3 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -448,6 +448,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+ 
+         @Override
+         public void onRegionRetired() {
++            io.papermc.paper.spi.PaperCommandContinuationSpi.clearRegionTickRateState(this.id); // GoldLeaf - GLF-11 S-002 cleanup
+             this.releaseRetiredWorldDataShell();
+         }
+ 
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index a52b63dc83dc93f100b921138b651fee891c18b6..353617c49f5f26d688c1fb9ecd585a63d41a51bf 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -208,14 +208,14 @@ public class Commands {
+         ExecuteCommand.register(this.dispatcher, context);
+         BossBarCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         ClearInventoryCommands.register(this.dispatcher, context);
+-        //CloneCommands.register(this.dispatcher, context); // Folia - region threading - TODO
+-        //ComputeCommand.register(this.dispatcher, context); // Folia - region threading - TODO
++        CloneCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 builder command
++        ComputeCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+         DamageCommand.register(this.dispatcher, context);
+-        //DataCommands.register(this.dispatcher, context); // Folia - region threading - TODO
++        DataCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+         //DataPackCommand.register(this.dispatcher, context); // Folia - region threading - TODO
+         //DebugCommand.register(this.dispatcher); // Folia - region threading - TODO
+         DefaultGameModeCommands.register(this.dispatcher);
+-        //DialogCommand.register(this.dispatcher, context); // Folia - region threading - TODO
++        DialogCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 SMP command
+         DifficultyCommand.register(this.dispatcher);
+         EffectCommands.register(this.dispatcher, context);
+         EmoteCommands.register(this.dispatcher);
+@@ -229,12 +229,12 @@ public class Commands {
+         GameRuleCommand.register(this.dispatcher, context);
+         GiveCommand.register(this.dispatcher, context);
+         HelpCommand.register(this.dispatcher);
+-        //ItemCommands.register(this.dispatcher, context); // Folia - region threading - TODO later
++        ItemCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+         KickCommand.register(this.dispatcher);
+         KillCommand.register(this.dispatcher);
+         ListPlayersCommand.register(this.dispatcher);
+         LocateCommand.register(this.dispatcher, context);
+-        //LootCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
++        LootCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+         MsgCommand.register(this.dispatcher);
+         SwingCommand.register(this.dispatcher);
+         ParticleCommand.register(this.dispatcher, context);
+@@ -257,7 +257,7 @@ public class Commands {
+         SetSpawnCommand.register(this.dispatcher);
+         SetWorldSpawnCommand.register(this.dispatcher);
+         SpectateCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+-        //SpreadPlayersCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        SpreadPlayersCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 async command
+         StopSoundCommand.register(this.dispatcher);
+         StopwatchCommand.register(this.dispatcher);
+         SummonCommand.register(this.dispatcher, context);
+@@ -267,11 +267,11 @@ public class Commands {
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+         //TestCommand.register(this.dispatcher, context); // Folia - region threading
+-        //TickCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        TickCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 multi-region tick command
+         TimeCommand.register(this.dispatcher, context);
+         TitleCommand.register(this.dispatcher, context);
+         //TriggerCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-        //WaypointCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
++        WaypointCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 SMP command later
+         WeatherCommand.register(this.dispatcher);
+         WorldBorderCommand.register(this.dispatcher);
+         if (JvmProfiler.INSTANCE.isAvailable()) {
+diff --git a/net/minecraft/server/ServerScoreboard.java b/net/minecraft/server/ServerScoreboard.java
+index a17c3fe969c5921408b8806258aa3c64a4d97850..fecd0b7f17784ad6bffc211311e02ce0481acb71 100644
+--- a/net/minecraft/server/ServerScoreboard.java
++++ b/net/minecraft/server/ServerScoreboard.java
+@@ -43,8 +43,8 @@ public class ServerScoreboard extends Scoreboard {
+     // GoldLeaf end
+ 
+     private final MinecraftServer server;
+-    private final Set<Objective> trackedObjectives = Sets.newHashSet();
+-    private boolean dirty;
++    private final Set<Objective> trackedObjectives = java.util.concurrent.ConcurrentHashMap.newKeySet(); // GoldLeaf - GLF-11 region-safe tracked objectives
++    private volatile boolean dirty; // GoldLeaf - GLF-11 cross-region visibility
+ 
+     public ServerScoreboard(final MinecraftServer server) {
+         this.server = server;
+diff --git a/net/minecraft/server/ServerTickRateManager.java b/net/minecraft/server/ServerTickRateManager.java
+index eeb2f88723b37bb3cada04bf3098dd46f0ed7316..feed070c2f46023a3a18eed0c4e47c0a104cb1b0 100644
+--- a/net/minecraft/server/ServerTickRateManager.java
++++ b/net/minecraft/server/ServerTickRateManager.java
+@@ -16,18 +16,72 @@ public class ServerTickRateManager extends TickRateManager {
+     private boolean previousIsFrozen = false;
+     private final MinecraftServer server;
+     private boolean silent; // Paper - silence feedback when API requests sprint
++    // GoldLeaf start - GLF-11 lock-free multi-region TickRateSnapshot publishing (REQ-GL-COMPAT-010)
++    private final java.util.concurrent.atomic.AtomicLong goldleaf$stepEpoch = new java.util.concurrent.atomic.AtomicLong(0L);
++    private final java.util.concurrent.atomic.AtomicLong goldleaf$sprintEpoch = new java.util.concurrent.atomic.AtomicLong(0L);
++
++    private void goldleaf$publishSnapshot(final boolean bumpStepEpoch, final boolean bumpSprintEpoch) {
++        final long stepEp = bumpStepEpoch ? this.goldleaf$stepEpoch.incrementAndGet() : this.goldleaf$stepEpoch.get();
++        final long sprintEp = bumpSprintEpoch ? this.goldleaf$sprintEpoch.incrementAndGet() : this.goldleaf$sprintEpoch.get();
++        io.papermc.paper.spi.PaperCommandContinuationSpi.publishTickRateSnapshot(
++            new io.papermc.paper.spi.PaperCommandContinuationSpi.TickRateSnapshot(
++                this.tickrate,
++                this.nanosecondsPerTick,
++                this.isFrozen,
++                stepEp,
++                Math.max(0, this.frozenTicksToRun),
++                this.scheduledCurrentSprintTicks > 0L && this.remainingSprintTicks > 0L,
++                sprintEp,
++                (int) Math.min(Integer.MAX_VALUE, Math.max(0L, this.remainingSprintTicks))
++            )
++        );
++    }
++
++    @Override
++    public boolean runsNormally() {
++        final io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle handle =
++            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionHandle();
++        if (handle != null) {
++            return handle.goldleaf$runsSimulationThisTick();
++        }
++        final io.papermc.paper.spi.PaperCommandContinuationSpi.TickRateSnapshot snap =
++            io.papermc.paper.spi.PaperCommandContinuationSpi.currentTickRateSnapshot();
++        return !snap.frozen() || snap.stepTicks() > 0;
++    }
++
++    @Override
++    public boolean isFrozen() {
++        return io.papermc.paper.spi.PaperCommandContinuationSpi.currentTickRateSnapshot().frozen();
++    }
++
++    @Override
++    public float tickrate() {
++        return io.papermc.paper.spi.PaperCommandContinuationSpi.currentTickRateSnapshot().rate();
++    }
++
++    @Override
++    public long nanosecondsPerTick() {
++        return io.papermc.paper.spi.PaperCommandContinuationSpi.currentTickRateSnapshot().nanosPerTick();
++    }
++    // GoldLeaf end
+ 
+     public ServerTickRateManager(final MinecraftServer server) {
+         this.server = server;
+     }
+ 
+     public boolean isSprinting() {
+-        return this.scheduledCurrentSprintTicks > 0L;
++        return io.papermc.paper.spi.PaperCommandContinuationSpi.currentTickRateSnapshot().sprinting();
+     }
+ 
+     @Override
+     public void setFrozen(final boolean frozen) {
+         super.setFrozen(frozen);
++        if (frozen) {
++            this.frozenTicksToRun = 0;
++            this.remainingSprintTicks = 0L;
++            this.scheduledCurrentSprintTicks = 0L;
++        }
++        this.goldleaf$publishSnapshot(frozen, frozen); // GoldLeaf - GLF-11
+         this.updateStateToClients();
+     }
+ 
+@@ -45,6 +99,7 @@ public class ServerTickRateManager extends TickRateManager {
+         }
+ 
+         this.frozenTicksToRun = ticks;
++        this.goldleaf$publishSnapshot(true, false); // GoldLeaf - GLF-11
+         this.updateStepTicks();
+         return true;
+     }
+@@ -52,6 +107,7 @@ public class ServerTickRateManager extends TickRateManager {
+     public boolean stopStepping() {
+         if (this.frozenTicksToRun > 0) {
+             this.frozenTicksToRun = 0;
++            this.goldleaf$publishSnapshot(true, false); // GoldLeaf - GLF-11
+             this.updateStepTicks();
+             return true;
+         } else {
+@@ -81,7 +137,9 @@ public class ServerTickRateManager extends TickRateManager {
+         this.scheduledCurrentSprintTicks = time;
+         this.remainingSprintTicks = time;
+         this.previousIsFrozen = this.isFrozen();
+-        this.setFrozen(false);
++        super.setFrozen(false);
++        this.goldleaf$publishSnapshot(false, true); // GoldLeaf - GLF-11
++        this.updateStateToClients();
+         return interrupted;
+     }
+ 
+@@ -125,6 +183,7 @@ public class ServerTickRateManager extends TickRateManager {
+     @Override
+     public void setTickRate(final float rate) {
+         super.setTickRate(rate);
++        this.goldleaf$publishSnapshot(false, false); // GoldLeaf - GLF-11
+         this.server.onTickRateChanged();
+         this.updateStateToClients();
+     }
+diff --git a/net/minecraft/server/commands/CloneCommands.java b/net/minecraft/server/commands/CloneCommands.java
+index 50d671bc5a8860883239590c030881043c791ca1..6a45f513d989cfc710b31f31df30ab882745905e 100644
+--- a/net/minecraft/server/commands/CloneCommands.java
++++ b/net/minecraft/server/commands/CloneCommands.java
+@@ -199,6 +199,15 @@ public class CloneCommands {
+             throw ERROR_FAILED.create();
+         }
+ 
++        // GoldLeaf start - GLF-11 cross-region & cross-dimension 3-stage /clone pipeline (F-001, S-005, COMPAT-09)
++        if (fromDimension != toDimension
++            || !isBoxOwnedByCurrentThread(fromDimension, from)
++            || !isBoxOwnedByCurrentThread(toDimension, destination)) {
++            cloneCrossRegion(source, fromDimension, toDimension, from, destination, predicate, mode, strict);
++            return 0;
++        }
++        // GoldLeaf end
++
+         List<CloneCommands.CloneBlockInfo> solidList = Lists.newArrayList();
+         List<CloneCommands.CloneBlockInfo> blockEntitiesList = Lists.newArrayList();
+         List<CloneCommands.CloneBlockInfo> otherBlocksList = Lists.newArrayList();
+@@ -311,6 +320,262 @@ public class CloneCommands {
+         return count;
+     }
+ 
++    // GoldLeaf start - GLF-11 cross-region & cross-dimension 3-stage /clone pipeline (F-001, S-005, COMPAT-09)
++    private static boolean isBoxOwnedByCurrentThread(final ServerLevel level, final BoundingBox box) {
++        final int minCx = (box.minX() - 16) >> 4;
++        final int maxCx = (box.maxX() + 16) >> 4;
++        final int minCz = (box.minZ() - 16) >> 4;
++        final int maxCz = (box.maxZ() + 16) >> 4;
++        for (int cz = minCz; cz <= maxCz; cz++) {
++            for (int cx = minCx; cx <= maxCx; cx++) {
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, cx, cz)) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    private static void cloneCrossRegion(
++        final CommandSourceStack source,
++        final ServerLevel fromDimension,
++        final ServerLevel toDimension,
++        final BoundingBox from,
++        final BoundingBox destination,
++        final Predicate<BlockInWorld> predicate,
++        final CloneCommands.Mode mode,
++        final boolean strict
++    ) {
++        final BlockPos offset = new BlockPos(
++            destination.minX() - from.minX(),
++            destination.minY() - from.minY(),
++            destination.minZ() - from.minZ()
++        );
++        final int fromShift = fromDimension.moonrise$getRegionChunkShift();
++        final int toShift = toDimension.moonrise$getRegionChunkShift();
++        final java.util.Map<Long, BoundingBox> sourceBoxes = new java.util.LinkedHashMap<>();
++        final int minFromSecX = (from.minX() >> 4) >> fromShift;
++        final int maxFromSecX = (from.maxX() >> 4) >> fromShift;
++        final int minFromSecZ = (from.minZ() >> 4) >> fromShift;
++        final int maxFromSecZ = (from.maxZ() >> 4) >> fromShift;
++        final int blocksPerFromSec = 16 << fromShift;
++        for (int sz = minFromSecZ; sz <= maxFromSecZ; sz++) {
++            final int bMinZ = Math.max(from.minZ(), sz * blocksPerFromSec);
++            final int bMaxZ = Math.min(from.maxZ(), (sz + 1) * blocksPerFromSec - 1);
++            for (int sx = minFromSecX; sx <= maxFromSecX; sx++) {
++                final int bMinX = Math.max(from.minX(), sx * blocksPerFromSec);
++                final int bMaxX = Math.min(from.maxX(), (sx + 1) * blocksPerFromSec - 1);
++                sourceBoxes.put(
++                    ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(sx, sz),
++                    new BoundingBox(bMinX, from.minY(), bMinZ, bMaxX, from.maxY(), bMaxZ)
++                );
++            }
++        }
++
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedSolids = new java.util.concurrent.ConcurrentLinkedQueue<>();
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedBlockEntities = new java.util.concurrent.ConcurrentLinkedQueue<>();
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedOthers = new java.util.concurrent.ConcurrentLinkedQueue<>();
++        final java.util.Map<Long, List<BlockPos>> clearBySourceRegion = new java.util.concurrent.ConcurrentHashMap<>();
++        final java.util.concurrent.atomic.AtomicInteger remainingSources = new java.util.concurrent.atomic.AtomicInteger(sourceBoxes.size());
++        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
++
++        for (final java.util.Map.Entry<Long, BoundingBox> entry : sourceBoxes.entrySet()) {
++            final long secKey = entry.getKey();
++            final BoundingBox subBox = entry.getValue();
++            final int anchorCx = subBox.minX() >> 4;
++            final int anchorCz = subBox.minZ() >> 4;
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                fromDimension,
++                anchorCx,
++                anchorCz,
++                () -> {
++                    if (failed.get()) {
++                        return;
++                    }
++                    final BlockPos subStart = new BlockPos(subBox.minX(), subBox.minY(), subBox.minZ());
++                    final BlockPos subEnd = new BlockPos(subBox.maxX(), subBox.maxY(), subBox.maxZ());
++                    if (!fromDimension.hasChunksAt(subStart, subEnd)) {
++                        if (failed.compareAndSet(false, true)) {
++                            source.sendFailure((Component) BlockPosArgument.ERROR_NOT_LOADED.create().getRawMessage());
++                            source.callback().onFailure();
++                        }
++                        return;
++                    }
++                    final List<BlockPos> localClear = new java.util.ArrayList<>();
++                    try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
++                        for (int z = subBox.minZ(); z <= subBox.maxZ(); z++) {
++                            for (int y = subBox.minY(); y <= subBox.maxY(); y++) {
++                                for (int x = subBox.minX(); x <= subBox.maxX(); x++) {
++                                    final BlockPos srcPos = new BlockPos(x, y, z);
++                                    final BlockPos dstPos = srcPos.offset(offset);
++                                    final BlockInWorld block = new BlockInWorld(fromDimension, srcPos, false);
++                                    final BlockState blockState = block.getState();
++                                    if (predicate.test(block)) {
++                                        final BlockEntity blockEntity = fromDimension.getBlockEntity(srcPos);
++                                        if (blockEntity != null) {
++                                            final TagValueOutput output = TagValueOutput.createWithContext(
++                                                reporter.forChild(blockEntity.problemPath()),
++                                                source.registryAccess()
++                                            );
++                                            blockEntity.saveCustomOnly(output);
++                                            final CloneCommands.CloneBlockEntityInfo beInfo = new CloneCommands.CloneBlockEntityInfo(
++                                                output.buildResult(),
++                                                blockEntity.components()
++                                            );
++                                            capturedBlockEntities.add(new CloneCommands.CloneBlockInfo(dstPos, blockState, beInfo, Blocks.AIR.defaultBlockState()));
++                                            localClear.add(srcPos);
++                                        } else if (!blockState.isSolidRender() && !blockState.isCollisionShapeFullBlock(fromDimension, srcPos)) {
++                                            capturedOthers.add(new CloneCommands.CloneBlockInfo(dstPos, blockState, null, Blocks.AIR.defaultBlockState()));
++                                            localClear.add(0, srcPos);
++                                        } else {
++                                            capturedSolids.add(new CloneCommands.CloneBlockInfo(dstPos, blockState, null, Blocks.AIR.defaultBlockState()));
++                                            localClear.add(srcPos);
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    if (!localClear.isEmpty()) {
++                        clearBySourceRegion.put(secKey, localClear);
++                    }
++                    if (remainingSources.decrementAndGet() == 0 && !failed.get()) {
++                        final Runnable stage3Apply = () -> applyCrossRegionDestination(
++                            source,
++                            toDimension,
++                            toShift,
++                            capturedSolids,
++                            capturedBlockEntities,
++                            capturedOthers,
++                            strict
++                        );
++                        if (mode == CloneCommands.Mode.MOVE && !clearBySourceRegion.isEmpty()) {
++                            final int defaultUpdateFlags = 2 | (strict ? 816 : 0);
++                            final int standardUpdateFlags = strict ? defaultUpdateFlags : Block.UPDATE_ALL;
++                            final java.util.concurrent.atomic.AtomicInteger remainingClears =
++                                new java.util.concurrent.atomic.AtomicInteger(clearBySourceRegion.size());
++                            for (final List<BlockPos> clearPositions : clearBySourceRegion.values()) {
++                                final BlockPos anchor = clearPositions.getFirst();
++                                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                                    fromDimension,
++                                    anchor.getX() >> 4,
++                                    anchor.getZ() >> 4,
++                                    () -> {
++                                        for (final BlockPos p : clearPositions) {
++                                            fromDimension.setBlock(p, Blocks.BARRIER.defaultBlockState(), defaultUpdateFlags | Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
++                                        }
++                                        for (final BlockPos p : clearPositions) {
++                                            fromDimension.setBlock(p, Blocks.AIR.defaultBlockState(), standardUpdateFlags);
++                                        }
++                                        if (remainingClears.decrementAndGet() == 0) {
++                                            stage3Apply.run();
++                                        }
++                                    }
++                                );
++                            }
++                        } else {
++                            stage3Apply.run();
++                        }
++                    }
++                }
++            );
++        }
++    }
++
++    private static void applyCrossRegionDestination(
++        final CommandSourceStack source,
++        final ServerLevel toDimension,
++        final int toShift,
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedSolids,
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedBlockEntities,
++        final java.util.Queue<CloneCommands.CloneBlockInfo> capturedOthers,
++        final boolean strict
++    ) {
++        final java.util.Map<Long, List<CloneCommands.CloneBlockInfo>> byDestRegion = new java.util.LinkedHashMap<>();
++        final io.papermc.paper.threadedregions.spi.RegionShardFence fence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        final java.util.function.Consumer<CloneCommands.CloneBlockInfo> bucket = info -> {
++            final int secX = (info.pos.getX() >> 4) >> toShift;
++            final int secZ = (info.pos.getZ() >> 4) >> toShift;
++            if (fence != null && fence.isRemoteLeasedSection(toDimension, secX, secZ)) {
++                return;
++            }
++            final long key = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(secX, secZ);
++            byDestRegion.computeIfAbsent(key, ignored -> new java.util.ArrayList<>()).add(info);
++        };
++        capturedSolids.forEach(bucket);
++        capturedBlockEntities.forEach(bucket);
++        capturedOthers.forEach(bucket);
++
++        if (byDestRegion.isEmpty()) {
++            source.sendFailure((Component) ERROR_FAILED.create().getRawMessage());
++            source.callback().onFailure();
++            return;
++        }
++
++        final int defaultUpdateFlags = 2 | (strict ? 816 : 0);
++        final java.util.concurrent.atomic.AtomicInteger totalApplied = new java.util.concurrent.atomic.AtomicInteger(0);
++        final java.util.concurrent.atomic.AtomicInteger remainingDest = new java.util.concurrent.atomic.AtomicInteger(byDestRegion.size());
++
++        for (final List<CloneCommands.CloneBlockInfo> regionInfos : byDestRegion.values()) {
++            final BlockPos anchor = regionInfos.getFirst().pos;
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                toDimension,
++                anchor.getX() >> 4,
++                anchor.getZ() >> 4,
++                () -> {
++                    int localApplied = 0;
++                    final List<CloneCommands.CloneBlockInfo> withPrev = new java.util.ArrayList<>(regionInfos.size());
++                    try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
++                        for (final CloneCommands.CloneBlockInfo info : regionInfos) {
++                            if (toDimension.isLoaded(info.pos)) {
++                                withPrev.add(new CloneCommands.CloneBlockInfo(info.pos, info.state, info.blockEntityInfo, toDimension.getBlockState(info.pos)));
++                            }
++                        }
++                        final List<CloneCommands.CloneBlockInfo> reverse = Lists.reverse(withPrev);
++                        for (final CloneCommands.CloneBlockInfo info : reverse) {
++                            toDimension.setBlock(info.pos, Blocks.BARRIER.defaultBlockState(), defaultUpdateFlags | Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
++                        }
++                        for (final CloneCommands.CloneBlockInfo info : withPrev) {
++                            if (toDimension.setBlock(info.pos, info.state, defaultUpdateFlags)) {
++                                localApplied++;
++                            }
++                        }
++                        for (final CloneCommands.CloneBlockInfo info : withPrev) {
++                            if (info.blockEntityInfo != null) {
++                                final BlockEntity newBe = toDimension.getBlockEntity(info.pos);
++                                if (newBe != null) {
++                                    newBe.loadCustomOnly(
++                                        TagValueInput.create(reporter.forChild(newBe.problemPath()), toDimension.registryAccess(), info.blockEntityInfo.tag)
++                                    );
++                                    newBe.setComponents(info.blockEntityInfo.components);
++                                    newBe.setChanged();
++                                }
++                                toDimension.setBlock(info.pos, info.state, defaultUpdateFlags);
++                            }
++                        }
++                        if (!strict) {
++                            for (final CloneCommands.CloneBlockInfo info : reverse) {
++                                toDimension.updateNeighboursOnBlockSet(info.pos, info.previousStateAtDestination);
++                            }
++                        }
++                    }
++                    totalApplied.addAndGet(localApplied);
++                    if (remainingDest.decrementAndGet() == 0) {
++                        final int finalCount = totalApplied.get();
++                        if (finalCount == 0) {
++                            source.sendFailure((Component) ERROR_FAILED.create().getRawMessage());
++                            source.callback().onFailure();
++                        } else {
++                            source.sendSuccess(() -> Component.translatable("commands.clone.success", finalCount), true);
++                            source.callback().onSuccess(finalCount);
++                        }
++                    }
++                }
++            );
++        }
++    }
++    // GoldLeaf end
++
+     private record CloneBlockEntityInfo(CompoundTag tag, DataComponentMap components) {
+     }
+ 
+diff --git a/net/minecraft/server/commands/ComputeCommand.java b/net/minecraft/server/commands/ComputeCommand.java
+index 3898611f6c2716db8f20c3a207c2a3443c139a54..c0d04697b410824f363b10b75413daace9c5a84b 100644
+--- a/net/minecraft/server/commands/ComputeCommand.java
++++ b/net/minecraft/server/commands/ComputeCommand.java
+@@ -82,6 +82,26 @@ public class ComputeCommand {
+     private static int computeAsInt(
+         final CommandContext<CommandSourceStack> context, final LootContextSources.ContextDecorator decorator, final Holder<ContextIntProvider> provider
+     ) throws CommandSyntaxException {
++        // GoldLeaf start - GLF-11 route off-region block/entity LootContext evaluation to owning region (F-001)
++        if (!decorator.isContextOwnedByCurrentThread(context)) {
++            final CommandSourceStack source = context.getSource();
++            decorator.dispatchToContextRegion(context, () -> {
++                try {
++                    final LootContext lootContext = decorator.createContext(context);
++                    final int result = provider.value().getIntUnsafe(lootContext);
++                    printExactOutput(source, provider, result);
++                    source.callback().onSuccess(result);
++                } catch (final ArithmeticException e) {
++                    source.sendFailure(Component.literal(e.getMessage() != null ? e.getMessage() : "Invalid value"));
++                    source.callback().onFailure();
++                } catch (final CommandSyntaxException e) {
++                    source.sendFailure((Component) e.getRawMessage());
++                    source.callback().onFailure();
++                }
++            });
++            return 0;
++        }
++        // GoldLeaf end
+         LootContext lootContext = decorator.createContext(context);
+ 
+         try {
+@@ -100,6 +120,36 @@ public class ComputeCommand {
+         final Holder<ContextFloatProvider> provider,
+         final float scale
+     ) throws CommandSyntaxException {
++        // GoldLeaf start - GLF-11 route off-region block/entity LootContext evaluation to owning region (F-001)
++        if (!decorator.isContextOwnedByCurrentThread(context)) {
++            final CommandSourceStack source = context.getSource();
++            decorator.dispatchToContextRegion(context, () -> {
++                try {
++                    final LootContext lootContext = decorator.createContext(context);
++                    final float original = provider.value().getFloatUnsafe(lootContext);
++                    if (!Float.isFinite(original)) {
++                        source.sendFailure((Component) throwInvalidValue(provider, Float.toString(original)).getRawMessage());
++                        source.callback().onFailure();
++                        return;
++                    }
++                    final int result = Mth.floor(original * scale);
++                    if (result == original) {
++                        printExactOutput(source, provider, result);
++                    } else {
++                        printRoundedOutput(source, provider, result, original);
++                    }
++                    source.callback().onSuccess(result);
++                } catch (final ArithmeticException e) {
++                    source.sendFailure(Component.literal(e.getMessage() != null ? e.getMessage() : "Invalid value"));
++                    source.callback().onFailure();
++                } catch (final CommandSyntaxException e) {
++                    source.sendFailure((Component) e.getRawMessage());
++                    source.callback().onFailure();
++                }
++            });
++            return 0;
++        }
++        // GoldLeaf end
+         LootContext lootContext = decorator.createContext(context);
+ 
+         float original;
+diff --git a/net/minecraft/server/commands/DialogCommand.java b/net/minecraft/server/commands/DialogCommand.java
+index 387db3c3eacb807bd00dc0a10f2cdcfeedd8b3dd..9c1e8c78ab261d5bcc3daa860361d0d618481472 100644
+--- a/net/minecraft/server/commands/DialogCommand.java
++++ b/net/minecraft/server/commands/DialogCommand.java
+@@ -58,7 +58,13 @@ public class DialogCommand {
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer target : targets) {
+-            target.openDialog(dialog);
++            // GoldLeaf start - GLF-11 region-safe dialog dispatch (F-001)
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++                target.openDialog(dialog);
++            } else {
++                target.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> sp.openDialog(dialog));
++            }
++            // GoldLeaf end
+             tracker.track(target);
+         }
+ 
+@@ -69,7 +75,13 @@ public class DialogCommand {
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer target : targets) {
+-            target.connection.send(ClientboundClearDialogPacket.INSTANCE);
++            // GoldLeaf start - GLF-11 preserve per-player packet order across regions (F-001)
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++                target.connection.send(ClientboundClearDialogPacket.INSTANCE);
++            } else {
++                target.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> sp.connection.send(ClientboundClearDialogPacket.INSTANCE));
++            }
++            // GoldLeaf end
+             tracker.track(target);
+         }
+ 
+diff --git a/net/minecraft/server/commands/LootCommand.java b/net/minecraft/server/commands/LootCommand.java
+index d8797a5455faacf3dc4e36af45bec1db623a14b6..ca074c17394def3278654d804ae20a709f4d7fb2 100644
+--- a/net/minecraft/server/commands/LootCommand.java
++++ b/net/minecraft/server/commands/LootCommand.java
+@@ -271,6 +271,31 @@ public class LootCommand {
+     private static void blockDistribute(
+         final CommandSourceStack source, final BlockPos pos, final List<ItemStack> drops, final CommandResponseTracker<ItemStack> usedItems
+     ) throws CommandSyntaxException {
++        // GoldLeaf start - GLF-11 owning-region chunk routing for /loot insert (F-001, S-005)
++        final ServerLevel level = source.getLevel();
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++            final List<ItemStack> copies = drops.stream().map(ItemStack::copy).toList();
++            copies.forEach(usedItems::track);
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                level,
++                pos.getX() >> 4,
++                pos.getZ() >> 4,
++                () -> {
++                    if (!level.isLoaded(pos)) {
++                        return;
++                    }
++                    if (level.getBlockEntity(pos) instanceof Container container) {
++                        for (final ItemStack drop : copies) {
++                            if (distributeToContainer(container, drop.copy())) {
++                                container.setChanged();
++                            }
++                        }
++                    }
++                }
++            );
++            return;
++        }
++        // GoldLeaf end
+         Container container = BlockItemAccessor.getContainer(source, pos, ItemCommands.ERROR_TARGET_NOT_A_CONTAINER);
+ 
+         for (ItemStack drop : drops) {
+@@ -314,6 +339,39 @@ public class LootCommand {
+         final List<ItemStack> drops,
+         final CommandResponseTracker<ItemStack> usedItems
+     ) throws CommandSyntaxException {
++        // GoldLeaf start - GLF-11 owning-region chunk routing for /loot replace block (F-001, S-005)
++        final ServerLevel level = source.getLevel();
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++            final List<ItemStack> copies = drops.stream().map(ItemStack::copy).toList();
++            for (int i = 0; i < slotCount; i++) {
++                usedItems.track(i < copies.size() ? copies.get(i) : ItemStack.EMPTY);
++            }
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                level,
++                pos.getX() >> 4,
++                pos.getZ() >> 4,
++                () -> {
++                    if (!level.isLoaded(pos)) {
++                        return;
++                    }
++                    if (level.getBlockEntity(pos) instanceof Container container) {
++                        final int maxSlot = container.getContainerSize();
++                        if (startSlot >= 0 && startSlot < maxSlot) {
++                            for (int i = 0; i < slotCount; i++) {
++                                final int slot = startSlot + i;
++                                final ItemStack toAdd = i < copies.size() ? copies.get(i).copy() : ItemStack.EMPTY;
++                                if (slot < maxSlot && container.canPlaceItem(slot, toAdd)) {
++                                    container.setItem(slot, toAdd);
++                                }
++                            }
++                            container.setChanged();
++                        }
++                    }
++                }
++            );
++            return;
++        }
++        // GoldLeaf end
+         Container container = BlockItemAccessor.getContainer(source, pos, ItemCommands.ERROR_TARGET_NOT_A_CONTAINER);
+         int maxSlot = container.getContainerSize();
+         if (startSlot >= 0 && startSlot < maxSlot) {
+@@ -337,9 +395,21 @@ public class LootCommand {
+     private static void playerGive(final Collection<ServerPlayer> players, final List<ItemStack> drops, final CommandResponseTracker<ItemStack> usedItems) {
+         for (ItemStack drop : drops) {
+             for (ServerPlayer player : players) {
+-                if (player.getInventory().add(drop.copy())) {
++                // GoldLeaf start - GLF-11 region-safe /loot give (F-001)
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                    if (player.getInventory().add(drop.copy())) {
++                        usedItems.track(drop);
++                    }
++                } else {
++                    final ItemStack copy = drop.copy();
+                     usedItems.track(drop);
++                    player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> {
++                        if (sp.getInventory().add(copy)) {
++                            sp.containerMenu.broadcastChanges();
++                        }
++                    });
+                 }
++                // GoldLeaf end
+             }
+         }
+     }
+@@ -364,12 +434,33 @@ public class LootCommand {
+         final CommandResponseTracker<ItemStack> usedItems
+     ) {
+         for (Entity entity : entities) {
+-            if (entity instanceof ServerPlayer player) {
+-                setSlots(entity, drops, startSlot, count, usedItems);
+-                player.containerMenu.broadcastChanges();
++            // GoldLeaf start - GLF-11 region-safe /loot replace entity (F-001)
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                if (entity instanceof ServerPlayer player) {
++                    setSlots(entity, drops, startSlot, count, usedItems);
++                    player.containerMenu.broadcastChanges();
++                } else {
++                    setSlots(entity, drops, startSlot, count, usedItems);
++                }
+             } else {
+-                setSlots(entity, drops, startSlot, count, usedItems);
++                final List<ItemStack> copies = drops.stream().map(ItemStack::copy).toList();
++                for (int i = 0; i < count; i++) {
++                    usedItems.track(i < copies.size() ? copies.get(i) : ItemStack.EMPTY);
++                }
++                entity.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity targetEntity) -> {
++                    for (int i = 0; i < count; i++) {
++                        final ItemStack item = i < copies.size() ? copies.get(i).copy() : ItemStack.EMPTY;
++                        final SlotAccess slotAccess = targetEntity.getSlot(startSlot + i);
++                        if (slotAccess != null) {
++                            slotAccess.set(item);
++                        }
++                    }
++                    if (targetEntity instanceof ServerPlayer player) {
++                        player.containerMenu.broadcastChanges();
++                    }
++                });
+             }
++            // GoldLeaf end
+         }
+     }
+ 
+@@ -377,6 +468,26 @@ public class LootCommand {
+         final CommandSourceStack source, final Vec3 pos, final List<ItemStack> drops, final CommandResponseTracker<ItemStack> usedItems
+     ) {
+         ServerLevel level = source.getLevel();
++        // GoldLeaf start - GLF-11 region-safe /loot spawn (F-001)
++        final BlockPos blockPos = BlockPos.containing(pos);
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, blockPos)) {
++            final List<ItemStack> copies = drops.stream().map(ItemStack::copy).toList();
++            copies.forEach(usedItems::track);
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                level,
++                blockPos.getX() >> 4,
++                blockPos.getZ() >> 4,
++                () -> {
++                    for (final ItemStack drop : copies) {
++                        final ItemEntity entity = new ItemEntity(level, pos.x, pos.y, pos.z, drop.copy());
++                        entity.setDefaultPickUpDelay();
++                        level.addFreshEntity(entity);
++                    }
++                }
++            );
++            return;
++        }
++        // GoldLeaf end
+         drops.forEach(drop -> {
+             ItemEntity entity = new ItemEntity(level, pos.x, pos.y, pos.z, drop.copy());
+             entity.setDefaultPickUpDelay();
+@@ -399,6 +510,29 @@ public class LootCommand {
+     ) throws CommandSyntaxException {
+         CommandSourceStack source = context.getSource();
+         ServerLevel level = source.getLevel();
++        // GoldLeaf start - GLF-11 owning-region routing for /loot ... mine <pos> (F-001, S-005)
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                level,
++                pos.getX() >> 4,
++                pos.getZ() >> 4,
++                () -> {
++                    if (!level.isLoaded(pos)) {
++                        source.callback().onFailure();
++                        return;
++                    }
++                    try {
++                        final int res = dropBlockLoot(context, pos, tool, output);
++                        source.callback().onSuccess(res);
++                    } catch (final CommandSyntaxException ex) {
++                        source.sendFailure((Component) ex.getRawMessage());
++                        source.callback().onFailure();
++                    }
++                }
++            );
++            return 0;
++        }
++        // GoldLeaf end
+         BlockState blockState = level.getBlockState(pos);
+         BlockEntity blockEntity = level.getBlockEntity(pos);
+         Optional<ResourceKey<LootTable>> lootTable = blockState.getBlock().getLootTable();
+@@ -419,6 +553,21 @@ public class LootCommand {
+     }
+ 
+     private static int dropKillLoot(final CommandContext<CommandSourceStack> context, final Entity target, final LootCommand.DropConsumer output) throws CommandSyntaxException {
++        // GoldLeaf start - GLF-11 owning-region routing for /loot ... kill <target> (F-001)
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++            final CommandSourceStack source = context.getSource();
++            target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity e) -> {
++                try {
++                    final int res = dropKillLoot(context, e, output);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            });
++            return 0;
++        }
++        // GoldLeaf end
+         Optional<ResourceKey<LootTable>> lootTableId = target.getLootTable();
+         if (lootTableId.isEmpty()) {
+             throw ERROR_NO_ENTITY_LOOT_TABLE.create(target.getDisplayName());
+diff --git a/net/minecraft/server/commands/LootContextSources.java b/net/minecraft/server/commands/LootContextSources.java
+index e71746072144d4c8b68fdbc990a72d3c49974425..a8fbe5af5df21facfd3c3497fe87d06a1af57bd3 100644
+--- a/net/minecraft/server/commands/LootContextSources.java
++++ b/net/minecraft/server/commands/LootContextSources.java
+@@ -73,6 +73,37 @@ public class LootContextSources {
+             LootParams params = this.createParams(context);
+             return new LootContext.Builder(params).create(Optional.empty());
+         }
++
++        // GoldLeaf start - GLF-11 region-ownership helper for block/entity LootContext evaluation (F-001)
++        default boolean isContextOwnedByCurrentThread(final CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
++            if (context.getNodes().stream().anyMatch(n -> "computePos".equals(n.getNode().getName()))) {
++                final BlockPos pos = BlockPosArgument.getLoadedBlockPos(context, "computePos");
++                return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(context.getSource().getLevel(), pos);
++            }
++            if (context.getNodes().stream().anyMatch(n -> "computeTarget".equals(n.getNode().getName()))) {
++                final Entity target = EntityArgument.getEntity(context, "computeTarget");
++                return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target);
++            }
++            return true;
++        }
++
++        default void dispatchToContextRegion(final CommandContext<CommandSourceStack> context, final Runnable action) throws CommandSyntaxException {
++            if (context.getNodes().stream().anyMatch(n -> "computePos".equals(n.getNode().getName()))) {
++                final BlockPos pos = BlockPosArgument.getLoadedBlockPos(context, "computePos");
++                final ServerLevel level = context.getSource().getLevel();
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueOrExecuteTickTask(
++                    level, pos.getX() >> 4, pos.getZ() >> 4, action
++                );
++                return;
++            }
++            if (context.getNodes().stream().anyMatch(n -> "computeTarget".equals(n.getNode().getName()))) {
++                final Entity target = EntityArgument.getEntity(context, "computeTarget");
++                target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity e) -> action.run());
++                return;
++            }
++            action.run();
++        }
++        // GoldLeaf end
+     }
+ 
+     @FunctionalInterface
+diff --git a/net/minecraft/server/commands/SpreadPlayersCommand.java b/net/minecraft/server/commands/SpreadPlayersCommand.java
+index 04cf77b77516fc3eae7231586a9519c24bc1fcf8..0ac203c09a4f8727b92269f8b2711e28325d62f5 100644
+--- a/net/minecraft/server/commands/SpreadPlayersCommand.java
++++ b/net/minecraft/server/commands/SpreadPlayersCommand.java
+@@ -122,6 +122,251 @@ public class SpreadPlayersCommand {
+         SpreadPlayersCommand.Position[] positions = createInitialPositions(
+             random, respectTeams ? getNumberOfTeams(entities) : entities.size(), minX, minZ, maxX, maxZ
+         );
++        // GoldLeaf start - GLF-11 non-blocking async /spreadplayers with bounded chunk probes & teleportAsync (S-005, F-001)
++        spreadPositionsGeometryOnly(center, spreadDistance, random, minX, minZ, maxX, maxZ, positions, respectTeams);
++        probeAndTeleportAsync(source, level, center, maxHeight, minX, minZ, maxX, maxZ, respectTeams, entities, positions, random);
++        return positions.length;
++    }
++
++    private static void spreadPositionsGeometryOnly(
++        final Vec2 center,
++        final double spreadDist,
++        final RandomSource random,
++        final double minX,
++        final double minZ,
++        final double maxX,
++        final double maxZ,
++        final SpreadPlayersCommand.Position[] positions,
++        final boolean respectTeams
++    ) throws CommandSyntaxException {
++        boolean hasCollisions = true;
++        double minDistance = Float.MAX_VALUE;
++        int iteration;
++        for (iteration = 0; iteration < MAX_ITERATION_COUNT && hasCollisions; iteration++) {
++            hasCollisions = false;
++            minDistance = Float.MAX_VALUE;
++            for (int i = 0; i < positions.length; i++) {
++                final SpreadPlayersCommand.Position position = positions[i];
++                int neighbourCount = 0;
++                final SpreadPlayersCommand.Position averageNeighbourPos = new SpreadPlayersCommand.Position();
++                for (int j = 0; j < positions.length; j++) {
++                    if (i != j) {
++                        final SpreadPlayersCommand.Position neighbour = positions[j];
++                        final double dist = position.dist(neighbour);
++                        minDistance = Math.min(dist, minDistance);
++                        if (dist < spreadDist) {
++                            neighbourCount++;
++                            averageNeighbourPos.x += neighbour.x - position.x;
++                            averageNeighbourPos.z += neighbour.z - position.z;
++                        }
++                    }
++                }
++                if (neighbourCount > 0) {
++                    averageNeighbourPos.x /= neighbourCount;
++                    averageNeighbourPos.z /= neighbourCount;
++                    if (averageNeighbourPos.getLength() > 0.0) {
++                        averageNeighbourPos.normalize();
++                        position.moveAway(averageNeighbourPos);
++                    } else {
++                        position.randomize(random, minX, minZ, maxX, maxZ);
++                    }
++                    hasCollisions = true;
++                }
++                if (position.clamp(minX, minZ, maxX, maxZ)) {
++                    hasCollisions = true;
++                }
++            }
++        }
++        if (minDistance == Float.MAX_VALUE) {
++            minDistance = 0.0;
++        }
++        if (iteration >= MAX_ITERATION_COUNT) {
++            if (respectTeams) {
++                throw ERROR_FAILED_TO_SPREAD_TEAMS.create(positions.length, center.x, center.y, String.format(Locale.ROOT, "%.2f", minDistance));
++            } else {
++                throw ERROR_FAILED_TO_SPREAD_ENTITIES.create(positions.length, center.x, center.y, String.format(Locale.ROOT, "%.2f", minDistance));
++            }
++        }
++    }
++
++    private static void probeAndTeleportAsync(
++        final CommandSourceStack source,
++        final ServerLevel level,
++        final Vec2 center,
++        final int maxHeight,
++        final double minX,
++        final double minZ,
++        final double maxX,
++        final double maxZ,
++        final boolean respectTeams,
++        final Collection<? extends Entity> entities,
++        final SpreadPlayersCommand.Position[] positions,
++        final RandomSource random
++    ) {
++        final java.util.List<Entity> entityList = new java.util.ArrayList<>(entities);
++        final int count = positions.length;
++        if (count == 0) {
++            source.sendSuccess(
++                () -> Component.translatable("commands.spreadplayers.success." + (respectTeams ? "teams" : "entities"), 0, center.x, center.y, "0.00"),
++                true
++            );
++            return;
++        }
++        final int[] settledSpawnY = new int[count];
++        final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(count);
++        final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger(0);
++        final java.util.concurrent.atomic.AtomicInteger totalProbes = new java.util.concurrent.atomic.AtomicInteger(0);
++        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
++        final java.util.ArrayDeque<Integer> pending = new java.util.ArrayDeque<>(count);
++        for (int i = 0; i < count; i++) {
++            pending.add(i);
++        }
++
++        final Object queueLock = new Object();
++        final Runnable[] pumpRef = new Runnable[1];
++        pumpRef[0] = () -> {
++            while (true) {
++                final int idx;
++                final int cx;
++                final int cz;
++                synchronized (queueLock) {
++                    if (failed.get()
++                        || pending.isEmpty()
++                        || inFlight.get() >= io.papermc.paper.spi.PaperCommandContinuationSpi.MAX_CONCURRENT_SPREAD_PROBES) {
++                        return;
++                    }
++                    if (totalProbes.get() >= io.papermc.paper.spi.PaperCommandContinuationSpi.MAX_SPREAD_PROBES) {
++                        if (failed.compareAndSet(false, true)) {
++                            final CommandSyntaxException ex = respectTeams
++                                ? ERROR_FAILED_TO_SPREAD_TEAMS.create(count, center.x, center.y, "0.00")
++                                : ERROR_FAILED_TO_SPREAD_ENTITIES.create(count, center.x, center.y, "0.00");
++                            source.sendFailure((Component) ex.getRawMessage());
++                            source.callback().onFailure();
++                        }
++                        return;
++                    }
++                    idx = pending.pollFirst();
++                    cx = Mth.floor(positions[idx].x) >> 4;
++                    cz = Mth.floor(positions[idx].z) >> 4;
++                    inFlight.incrementAndGet();
++                    totalProbes.incrementAndGet();
++                }
++
++                level.moonrise$loadChunksAsync(
++                    cx,
++                    cx,
++                    cz,
++                    cz,
++                    net.minecraft.world.level.chunk.status.ChunkStatus.FULL,
++                    ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
++                    chunks -> {
++                        inFlight.decrementAndGet();
++                        if (failed.get()) {
++                            return;
++                        }
++                        final net.minecraft.world.level.chunk.ChunkAccess chunk = chunks.isEmpty() ? null : chunks.getFirst();
++                        boolean safe = false;
++                        int spawnY = maxHeight + 1;
++                        if (chunk != null) {
++                            spawnY = positions[idx].getSpawnY(chunk, maxHeight);
++                            final BlockPos below = BlockPos.containing(positions[idx].x, spawnY - 1, positions[idx].z);
++                            final BlockState state = chunk.getBlockState(below);
++                            safe = below.getY() < maxHeight && !state.liquid() && state.is(BlockTags.ENTITIES_CAN_TELEPORT_TO);
++                        }
++                        if (safe) {
++                            settledSpawnY[idx] = spawnY;
++                            if (remaining.decrementAndGet() == 0 && !failed.get()) {
++                                final double avgDist = dispatchSpreadTeleports(entityList, level, positions, settledSpawnY, respectTeams);
++                                source.sendSuccess(
++                                    () -> Component.translatable(
++                                        "commands.spreadplayers.success." + (respectTeams ? "teams" : "entities"),
++                                        positions.length,
++                                        center.x,
++                                        center.y,
++                                        String.format(Locale.ROOT, "%.2f", avgDist)
++                                    ),
++                                    true
++                                );
++                                source.callback().onSuccess(positions.length);
++                            }
++                        } else {
++                            synchronized (queueLock) {
++                                positions[idx].randomize(random, minX, minZ, maxX, maxZ);
++                                pending.addLast(idx);
++                            }
++                        }
++                        pumpRef[0].run();
++                    }
++                );
++            }
++        };
++        pumpRef[0].run();
++    }
++
++    private static double dispatchSpreadTeleports(
++        final Collection<? extends Entity> entities,
++        final ServerLevel level,
++        final SpreadPlayersCommand.Position[] positions,
++        final int[] spawnYs,
++        final boolean respectTeams
++    ) {
++        double avgDistance = 0.0;
++        int positionIndex = 0;
++        final Map<Team, Integer> teamPositionIndices = Maps.newHashMap();
++        for (final Entity entity : entities) {
++            final int idx;
++            if (respectTeams) {
++                final Team team = entity instanceof Player ? entity.getTeam() : null;
++                if (!teamPositionIndices.containsKey(team)) {
++                    teamPositionIndices.put(team, positionIndex++);
++                }
++                idx = teamPositionIndices.get(team);
++            } else {
++                idx = positionIndex++;
++            }
++            final SpreadPlayersCommand.Position pos = positions[idx];
++            final net.minecraft.world.phys.Vec3 targetVec = new net.minecraft.world.phys.Vec3(Mth.floor(pos.x) + 0.5, spawnYs[idx], Mth.floor(pos.z) + 0.5);
++            entity.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity e) -> {
++                e.stopRiding();
++                e.teleportAsync(
++                    level,
++                    targetVec,
++                    Float.valueOf(e.getYRot()),
++                    Float.valueOf(e.getXRot()),
++                    net.minecraft.world.phys.Vec3.ZERO,
++                    org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND,
++                    Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++                    null
++                );
++            });
++            double closest = Double.MAX_VALUE;
++            for (final SpreadPlayersCommand.Position testPosition : positions) {
++                if (pos != testPosition) {
++                    closest = Math.min(pos.dist(testPosition), closest);
++                }
++            }
++            avgDistance += closest == Double.MAX_VALUE ? 0.0 : closest;
++        }
++        return entities.size() < 2 ? 0.0 : avgDistance / entities.size();
++    }
++    // GoldLeaf end
++
++    private static int spreadPlayersLegacyUnused(
++        final CommandSourceStack source,
++        final Vec2 center,
++        final float spreadDistance,
++        final float maxRange,
++        final int maxHeight,
++        final boolean respectTeams,
++        final Collection<? extends Entity> entities,
++        final ServerLevel level,
++        final RandomSource random,
++        final double minX,
++        final double minZ,
++        final double maxX,
++        final double maxZ,
++        final SpreadPlayersCommand.Position[] positions
++    ) throws CommandSyntaxException {
+         spreadPositions(center, spreadDistance, level, random, minX, minZ, maxX, maxZ, maxHeight, positions, respectTeams);
+         double distance = setPlayerPositions(entities, level, positions, maxHeight, respectTeams);
+         source.sendSuccess(
+diff --git a/net/minecraft/server/commands/TickCommand.java b/net/minecraft/server/commands/TickCommand.java
+index a3cc2a2d02d516f04631525c5f454ec7c4cd7efd..48bdbe05d2a9af8cfe5e800ca024c07f0ccf8306 100644
+--- a/net/minecraft/server/commands/TickCommand.java
++++ b/net/minecraft/server/commands/TickCommand.java
+@@ -70,17 +70,36 @@ public class TickCommand {
+         return String.format(Locale.ROOT, "%.1f", (float)nanos / (float)TimeUtil.NANOSECONDS_PER_MILLISECOND);
+     }
+ 
++    // GoldLeaf start - GLF-11 global-thread routing & live region/global telemetry for /tick (REQ-GL-COMPAT-010)
++    private static void runOnGlobal(final Runnable task) {
++        if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++            task.run();
++        } else {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(task);
++        }
++    }
++
+     private static int setTickingRate(final CommandSourceStack source, final float rate) {
+-        ServerTickRateManager manager = source.getServer().tickRateManager();
+-        manager.setTickRate(rate);
+-        String tickRateString = String.format(Locale.ROOT, "%.1f", rate);
+-        source.sendSuccess(() -> Component.translatable("commands.tick.rate.success", tickRateString), true);
++        runOnGlobal(() -> {
++            ServerTickRateManager manager = source.getServer().tickRateManager();
++            manager.setTickRate(rate);
++            String tickRateString = String.format(Locale.ROOT, "%.1f", rate);
++            source.sendSuccess(() -> Component.translatable("commands.tick.rate.success", tickRateString), true);
++        });
+         return (int)rate;
+     }
+ 
+     private static int tickQuery(final CommandSourceStack source) {
+         ServerTickRateManager manager = source.getServer().tickRateManager();
+-        String busyTime = nanosToMilisString(source.getServer().getAverageTickTimeNanos());
++        final io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle handle =
++            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionHandle();
++        final ca.spottedleaf.common.time.TickData.TickReportData report = handle != null
++            ? handle.getTickReport5s(System.nanoTime())
++            : io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData().getTickReport5s(System.nanoTime());
++        final long avgBusyNanos = report != null
++            ? (long) report.timePerTickData().segmentAll().average()
++            : source.getServer().getAverageTickTimeNanos();
++        String busyTime = nanosToMilisString(avgBusyNanos);
+         float tickRate = manager.tickrate();
+         String tickRateString = String.format(Locale.ROOT, "%.1f", tickRate);
+         if (manager.isSprinting()) {
+@@ -89,7 +108,7 @@ public class TickCommand {
+         } else {
+             if (manager.isFrozen()) {
+                 source.sendSuccess(() -> Component.translatable("commands.tick.status.frozen"), false);
+-            } else if (manager.nanosecondsPerTick() < source.getServer().getAverageTickTimeNanos()) {
++            } else if (manager.nanosecondsPerTick() < avgBusyNanos) {
+                 source.sendSuccess(() -> Component.translatable("commands.tick.status.lagging"), false);
+             } else {
+                 source.sendSuccess(() -> Component.translatable("commands.tick.status.running"), false);
+@@ -99,71 +118,103 @@ public class TickCommand {
+             source.sendSuccess(() -> Component.translatable("commands.tick.query.rate.running", tickRateString, busyTime, milliSecondsPerTickTarget), false);
+         }
+ 
+-        long[] samples = Arrays.copyOf(source.getServer().getTickTimesNanos(), source.getServer().getTickTimesNanos().length);
+-        Arrays.sort(samples);
+-        String p50 = nanosToMilisString(samples[samples.length / 2]);
+-        String p95 = nanosToMilisString(samples[(int)(samples.length * 0.95)]);
+-        String p99 = nanosToMilisString(samples[(int)(samples.length * 0.99)]);
+-        source.sendSuccess(() -> Component.translatable("commands.tick.query.percentiles", p50, p95, p99, samples.length), false);
++        if (report != null) {
++            final var tickTime = report.timePerTickData();
++            final var seg = tickTime.segmentAll();
++            String p50 = nanosToMilisString((long) seg.median());
++            long p95Ns = tickTime.segment95PercentBest().count() > 0
++                ? (long) tickTime.segment95PercentBest().greatest()
++                : (long) seg.greatest();
++            String p95 = nanosToMilisString(p95Ns);
++            String p99 = nanosToMilisString((long) seg.greatest());
++            source.sendSuccess(() -> Component.translatable("commands.tick.query.percentiles", p50, p95, p99, seg.count()), false);
++        } else {
++            long[] samples = Arrays.copyOf(source.getServer().getTickTimesNanos(), source.getServer().getTickTimesNanos().length);
++            Arrays.sort(samples);
++            String p50 = nanosToMilisString(samples[samples.length / 2]);
++            String p95 = nanosToMilisString(samples[(int)(samples.length * 0.95)]);
++            String p99 = nanosToMilisString(samples[(int)(samples.length * 0.99)]);
++            source.sendSuccess(() -> Component.translatable("commands.tick.query.percentiles", p50, p95, p99, samples.length), false);
++        }
+         return (int)tickRate;
+     }
+ 
+     private static int sprint(final CommandSourceStack source, final int time) {
+-        boolean interrupted = source.getServer().tickRateManager().requestGameToSprint(time);
+-        if (interrupted) {
+-            source.sendSuccess(() -> Component.translatable("commands.tick.sprint.stop.success"), true);
+-        }
++        runOnGlobal(() -> {
++            boolean interrupted = source.getServer().tickRateManager().requestGameToSprint(time);
++            if (interrupted) {
++                source.sendSuccess(() -> Component.translatable("commands.tick.sprint.stop.success"), true);
++            }
+ 
+-        source.sendSuccess(() -> Component.translatable("commands.tick.status.sprinting"), true);
++            source.sendSuccess(() -> Component.translatable("commands.tick.status.sprinting"), true);
++        });
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+     private static int setFreeze(final CommandSourceStack source, final boolean freeze) {
+-        ServerTickRateManager manager = source.getServer().tickRateManager();
+-        if (freeze) {
+-            if (manager.isSprinting()) {
+-                manager.stopSprinting();
++        runOnGlobal(() -> {
++            ServerTickRateManager manager = source.getServer().tickRateManager();
++            if (freeze) {
++                if (manager.isSprinting()) {
++                    manager.stopSprinting();
++                }
++
++                if (manager.isSteppingForward()) {
++                    manager.stopStepping();
++                }
+             }
+ 
+-            if (manager.isSteppingForward()) {
+-                manager.stopStepping();
++            manager.setFrozen(freeze);
++            if (freeze) {
++                source.sendSuccess(() -> Component.translatable("commands.tick.status.frozen"), true);
++            } else {
++                source.sendSuccess(() -> Component.translatable("commands.tick.status.running"), true);
+             }
+-        }
+-
+-        manager.setFrozen(freeze);
+-        if (freeze) {
+-            source.sendSuccess(() -> Component.translatable("commands.tick.status.frozen"), true);
+-        } else {
+-            source.sendSuccess(() -> Component.translatable("commands.tick.status.running"), true);
+-        }
++        });
+ 
+         return freeze ? 1 : 0;
+     }
+ 
+     private static int step(final CommandSourceStack source, final int advance) throws CommandSyntaxException {
+-        if (!source.getServer().tickRateManager().stepGameIfPaused(advance)) {
++        if (!source.getServer().tickRateManager().isFrozen()) {
+             throw ERROR_TICK_STEP_NOT_FROZEN.create();
+         }
+-
+-        source.sendSuccess(() -> Component.translatable("commands.tick.step.success", advance), true);
++        runOnGlobal(() -> {
++            if (!source.getServer().tickRateManager().stepGameIfPaused(advance)) {
++                source.sendFailure((Component) ERROR_TICK_STEP_NOT_FROZEN.create().getRawMessage());
++                return;
++            }
++            source.sendSuccess(() -> Component.translatable("commands.tick.step.success", advance), true);
++        });
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+     private static int stopStepping(final CommandSourceStack source) throws CommandSyntaxException {
+-        if (!source.getServer().tickRateManager().stopStepping()) {
++        if (!source.getServer().tickRateManager().isSteppingForward()) {
+             throw ERROR_STEP_STOP_NOT_STEPPING.create();
+         }
+-
+-        source.sendSuccess(() -> Component.translatable("commands.tick.step.stop.success"), true);
++        runOnGlobal(() -> {
++            if (!source.getServer().tickRateManager().stopStepping()) {
++                source.sendFailure((Component) ERROR_STEP_STOP_NOT_STEPPING.create().getRawMessage());
++                return;
++            }
++            source.sendSuccess(() -> Component.translatable("commands.tick.step.stop.success"), true);
++        });
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+     private static int stopSprinting(final CommandSourceStack source) throws CommandSyntaxException {
+-        if (!source.getServer().tickRateManager().stopSprinting()) {
++        if (!source.getServer().tickRateManager().isSprinting()) {
+             throw ERROR_SPRINT_STOP_NOT_SPRINTING.create();
+         }
+-
+-        source.sendSuccess(() -> Component.translatable("commands.tick.sprint.stop.success"), true);
++        runOnGlobal(() -> {
++            if (!source.getServer().tickRateManager().stopSprinting()) {
++                source.sendFailure((Component) ERROR_SPRINT_STOP_NOT_SPRINTING.create().getRawMessage());
++                return;
++            }
++            source.sendSuccess(() -> Component.translatable("commands.tick.sprint.stop.success"), true);
++        });
+         return Command.SINGLE_SUCCESS;
+     }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/TimeCommand.java b/net/minecraft/server/commands/TimeCommand.java
+index ccc82abf6b1b9043f877294e175cfe68315e64ed..7b59e7cce122d7f2b19b8879dec965e8aac47cd8 100644
+--- a/net/minecraft/server/commands/TimeCommand.java
++++ b/net/minecraft/server/commands/TimeCommand.java
+@@ -164,9 +164,17 @@ public class TimeCommand {
+ 
+     private static int queryTime(final CommandSourceStack source, final Holder<WorldClock> clock) {
+         ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        // GoldLeaf start - GLF-11 inline global-thread fast path for execute store result
++        if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++            long totalTicks = clockManager.getInstance(clock).totalTicks();
++            source.sendSuccess(() -> Component.translatable("commands.time.query.absolute", clock.getRegisteredName(), totalTicks), false);
++            return wrapTime(totalTicks);
++        }
++        // GoldLeaf end
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         long totalTicks = clockManager.getInstance(clock).totalTicks();
+         source.sendSuccess(() -> Component.translatable("commands.time.query.absolute", clock.getRegisteredName(), totalTicks), false);
++        source.callback().onSuccess(wrapTime(totalTicks)); // GoldLeaf - GLF-11 deliver async store result
+         }); // Folia - region threading
+         return 0; // Folia - region threading
+     }
+@@ -177,9 +185,17 @@ public class TimeCommand {
+         }
+ 
+         ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        // GoldLeaf start - GLF-11 inline global-thread fast path for execute store result
++        if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++            long currentTicks = timeline.value().getCurrentTicks(clockManager);
++            source.sendSuccess(() -> Component.translatable("commands.time.query.timeline", timeline.getRegisteredName(), currentTicks), false);
++            return wrapTime(currentTicks);
++        }
++        // GoldLeaf end
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         long currentTicks = timeline.value().getCurrentTicks(clockManager);
+         source.sendSuccess(() -> Component.translatable("commands.time.query.timeline", timeline.getRegisteredName(), currentTicks), false);
++        source.callback().onSuccess(wrapTime(currentTicks)); // GoldLeaf - GLF-11 deliver async store result
+         }); // Folia - region threading
+         return 0; // Folia - region threading
+     }
+@@ -190,9 +206,17 @@ public class TimeCommand {
+         }
+ 
+         ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        // GoldLeaf start - GLF-11 inline global-thread fast path for execute store result
++        if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++            long repetitions = timeline.value().getPeriodCount(clockManager);
++            source.sendSuccess(() -> Component.translatable("commands.time.query.timeline.repetitions", timeline.getRegisteredName(), repetitions), false);
++            return wrapTime(repetitions);
++        }
++        // GoldLeaf end
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         long repetitions = timeline.value().getPeriodCount(clockManager);
+         source.sendSuccess(() -> Component.translatable("commands.time.query.timeline.repetitions", timeline.getRegisteredName(), repetitions), false);
++        source.callback().onSuccess(wrapTime(repetitions)); // GoldLeaf - GLF-11 deliver async store result
+         }); // Folia - region threading
+         return 0; // Folia - region threading
+     }
+diff --git a/net/minecraft/server/commands/WaypointCommand.java b/net/minecraft/server/commands/WaypointCommand.java
+index 1a826c3d697ab01a84a4b182d4185b1001b8d0fa..76f15ce256cff7129e2eb8850dd97c5642d20353 100644
+--- a/net/minecraft/server/commands/WaypointCommand.java
++++ b/net/minecraft/server/commands/WaypointCommand.java
+@@ -129,7 +129,7 @@ public class WaypointCommand {
+ 
+     private static int listWaypoints(final CommandSourceStack source) {
+         ServerLevel level = source.getLevel();
+-        Set<WaypointTransmitter> waypoints = level.getWaypointManager().transmitters();
++        java.util.List<WaypointTransmitter> waypoints = java.util.List.copyOf(level.getWaypointManager().transmitters()); // GoldLeaf - GLF-11 snapshot lock-free transmitters
+         String dimension = level.dimension().identifier().toString();
+         if (waypoints.isEmpty()) {
+             source.sendSuccess(() -> Component.translatable("commands.waypoint.list.empty", dimension), false);
+@@ -140,7 +140,13 @@ public class WaypointCommand {
+                     .map(
+                         transmitter -> {
+                             if (transmitter instanceof LivingEntity livingEntity) {
+-                                BlockPos pos = livingEntity.blockPosition();
++                                // GoldLeaf start - GLF-11 read immutable snapshot when entity is off-region (F-001)
++                                final io.papermc.paper.spi.PaperCommandContinuationSpi.WaypointSnapshot snap =
++                                    level.getWaypointManager().getWaypointSnapshot(livingEntity.getUUID());
++                                final BlockPos pos = (snap != null && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(livingEntity))
++                                    ? BlockPos.containing(snap.x(), snap.y(), snap.z())
++                                    : livingEntity.blockPosition();
++                                // GoldLeaf end
+                                 return livingEntity.getFeedbackDisplayName()
+                                     .copy()
+                                     .withStyle(
+@@ -166,6 +172,19 @@ public class WaypointCommand {
+     }
+ 
+     private static void mutateIcon(final CommandSourceStack source, final WaypointTransmitter waypoint, final Consumer<Waypoint.Icon> iconConsumer) {
++        // GoldLeaf start - GLF-11 route waypoint icon mutation to entity's owning region (F-001)
++        if (waypoint instanceof LivingEntity livingEntity && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(livingEntity)) {
++            livingEntity.getBukkitEntity().taskScheduler.scheduleOrExecute((LivingEntity le) -> {
++                if (le instanceof WaypointTransmitter wt) {
++                    final ServerLevel targetLevel = (ServerLevel) le.level();
++                    targetLevel.getWaypointManager().untrackWaypoint(wt);
++                    iconConsumer.accept(wt.waypointIcon());
++                    targetLevel.getWaypointManager().trackWaypoint(wt);
++                }
++            });
++            return;
++        }
++        // GoldLeaf end
+         ServerLevel level = (waypoint instanceof LivingEntity livingEntity) ? (ServerLevel) livingEntity.level() : source.getLevel(); // Paper - MC-300685 use level of waypoint if it's a living entity for broadcast
+         level.getWaypointManager().untrackWaypoint(waypoint);
+         iconConsumer.accept(waypoint.waypointIcon());
+diff --git a/net/minecraft/server/commands/data/BlockDataAccessor.java b/net/minecraft/server/commands/data/BlockDataAccessor.java
+index 9542b4cd6f049a52dedd17a5f58bd90921867295..edd4f8ac6b4cbace637499aa78ce3dc3502961df 100644
+--- a/net/minecraft/server/commands/data/BlockDataAccessor.java
++++ b/net/minecraft/server/commands/data/BlockDataAccessor.java
+@@ -27,7 +27,13 @@ public class BlockDataAccessor implements DataAccessor {
+     public static final ArgProvider.Factory<DataAccessor> PROVIDER = arg -> ArgProvider.create(
+         "block", () -> Commands.argument(arg, BlockPosArgument.blockPos()), context -> {
+             BlockPos pos = BlockPosArgument.getLoadedBlockPos(context, arg);
+-            BlockEntity entity = context.getSource().getLevel().getBlockEntity(pos);
++            // GoldLeaf start - GLF-11 defer off-region BlockEntity lookup until owning chunk tick thread (F-001)
++            final net.minecraft.server.level.ServerLevel level = context.getSource().getLevel();
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++                return new BlockDataAccessor(level, pos);
++            }
++            // GoldLeaf end
++            BlockEntity entity = level.getBlockEntity(pos);
+             if (entity == null) {
+                 throw ERROR_NOT_A_BLOCK_ENTITY.create();
+             } else {
+@@ -35,28 +41,89 @@ public class BlockDataAccessor implements DataAccessor {
+             }
+         }
+     );
+-    private final BlockEntity entity;
++    private @org.jspecify.annotations.Nullable BlockEntity entity;
++    private final net.minecraft.server.level.@org.jspecify.annotations.Nullable ServerLevel deferredLevel;
+     private final BlockPos pos;
+ 
+     public BlockDataAccessor(final BlockEntity entity, final BlockPos pos) {
+         this.entity = entity;
++        this.deferredLevel = entity.getLevel() instanceof net.minecraft.server.level.ServerLevel sl ? sl : null;
+         this.pos = pos;
+     }
+ 
++    // GoldLeaf start - GLF-11 deferred off-region constructor
++    public BlockDataAccessor(final net.minecraft.server.level.ServerLevel level, final BlockPos pos) {
++        this.entity = null;
++        this.deferredLevel = level;
++        this.pos = pos.immutable();
++    }
++
++    private BlockEntity resolveEntity() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
++        if (this.entity != null && !this.entity.isRemoved()) {
++            return this.entity;
++        }
++        if (this.deferredLevel != null && this.deferredLevel.isLoaded(this.pos)) {
++            final BlockEntity resolved = this.deferredLevel.getBlockEntity(this.pos);
++            if (resolved != null) {
++                this.entity = resolved;
++                return resolved;
++            }
++        }
++        throw ERROR_NOT_A_BLOCK_ENTITY.create();
++    }
++
++    @Override
++    public boolean isOwnedByCurrentThread() {
++        final net.minecraft.server.level.ServerLevel level = this.deferredLevel != null
++            ? this.deferredLevel
++            : (this.entity != null && this.entity.getLevel() instanceof net.minecraft.server.level.ServerLevel sl ? sl : null);
++        return level != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, this.pos);
++    }
++
++    @Override
++    public void executeOnOwningThread(final Runnable action, final Runnable onUnavailable) {
++        final net.minecraft.server.level.ServerLevel level = this.deferredLevel != null
++            ? this.deferredLevel
++            : (this.entity != null && this.entity.getLevel() instanceof net.minecraft.server.level.ServerLevel sl ? sl : null);
++        if (level == null) {
++            onUnavailable.run();
++            return;
++        }
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, this.pos)) {
++            action.run();
++            return;
++        }
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++            level,
++            this.pos.getX() >> 4,
++            this.pos.getZ() >> 4,
++            () -> {
++                if (!level.isLoaded(this.pos)) {
++                    onUnavailable.run();
++                    return;
++                }
++                action.run();
++            }
++        );
++    }
++    // GoldLeaf end
++
+     @Override
+-    public void setData(final CompoundTag tag) {
+-        BlockState state = this.entity.getLevel().getBlockState(this.pos);
++    public void setData(final CompoundTag tag) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
++        final BlockEntity resolved = this.resolveEntity();
++        BlockState state = resolved.getLevel().getBlockState(this.pos);
+ 
+-        try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(this.entity.problemPath(), LOGGER)) {
+-            this.entity.loadWithComponents(TagValueInput.create(reporter, this.entity.getLevel().registryAccess(), tag));
+-            this.entity.setChanged();
+-            this.entity.getLevel().sendBlockUpdated(this.pos, state, state, Block.UPDATE_ALL);
++        try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(resolved.problemPath(), LOGGER)) {
++            resolved.loadWithComponents(TagValueInput.create(reporter, resolved.getLevel().registryAccess(), tag));
++            resolved.setChanged();
++            resolved.getLevel().sendBlockUpdated(this.pos, state, state, Block.UPDATE_ALL);
+         }
+     }
+ 
+     @Override
+-    public CompoundTag getData() {
+-        return this.entity.saveWithFullMetadata(this.entity.getLevel().registryAccess());
++    public CompoundTag getData() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
++        final BlockEntity resolved = this.resolveEntity();
++        return resolved.saveWithFullMetadata(resolved.getLevel().registryAccess());
+     }
+ 
+     @Override
+diff --git a/net/minecraft/server/commands/data/DataAccessor.java b/net/minecraft/server/commands/data/DataAccessor.java
+index 8eed353e878d3c2bede58ed526c4bc065fe7db90..deba864e86204f0b439c3037d915a22ffba5a667 100644
+--- a/net/minecraft/server/commands/data/DataAccessor.java
++++ b/net/minecraft/server/commands/data/DataAccessor.java
+@@ -16,4 +16,14 @@ public interface DataAccessor {
+     Component getPrintSuccess(Tag data);
+ 
+     Component getPrintSuccess(NbtPathArgument.NbtPath path, double scale, int value);
++
++    // GoldLeaf start - GLF-11 region-safe ownership & non-blocking continuation dispatch (F-001, S-005)
++    default boolean isOwnedByCurrentThread() {
++        return true;
++    }
++
++    default void executeOnOwningThread(final Runnable action, final Runnable onUnavailable) {
++        action.run();
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/data/DataCommands.java b/net/minecraft/server/commands/data/DataCommands.java
+index b3539df4b3427d275e351f9fe4fa16331d1a420d..620756ceba99941dcb042bcaab86304b29f104cb 100644
+--- a/net/minecraft/server/commands/data/DataCommands.java
++++ b/net/minecraft/server/commands/data/DataCommands.java
+@@ -204,10 +204,10 @@ public class DataCommands {
+                             targetPathNode,
+                             manipulator -> sourceProvider.wrap(
+                                 Commands.literal("from"),
+-                                s -> s.executes(c -> manipulateData(c, targetProvider, manipulator, getSingletonSource(c, sourceProvider)))
++                                s -> s.executes(c -> manipulateDataFromAccessor(c, targetProvider, manipulator, sourceProvider, false, null, null, null))
+                                     .then(
+                                         Commands.argument("sourcePath", NbtPathArgument.nbtPath())
+-                                            .executes(c -> manipulateData(c, targetProvider, manipulator, resolveSourcePath(c, sourceProvider)))
++                                            .executes(c -> manipulateDataFromAccessor(c, targetProvider, manipulator, sourceProvider, true, null, null, null))
+                                     )
+                             )
+                         );
+@@ -216,43 +216,39 @@ public class DataCommands {
+                             manipulator -> sourceProvider.wrap(
+                                 Commands.literal("string"),
+                                 s -> s.executes(
+-                                        c -> manipulateData(c, targetProvider, manipulator, stringifyTagList(getSingletonSource(c, sourceProvider), str -> str))
++                                        c -> manipulateDataFromAccessor(c, targetProvider, manipulator, sourceProvider, false, str -> str, null, null)
+                                     )
+                                     .then(
+                                         Commands.argument("sourcePath", NbtPathArgument.nbtPath())
+                                             .executes(
+-                                                c -> manipulateData(
+-                                                    c, targetProvider, manipulator, stringifyTagList(resolveSourcePath(c, sourceProvider), str -> str)
+-                                                )
++                                                c -> manipulateDataFromAccessor(c, targetProvider, manipulator, sourceProvider, true, str -> str, null, null)
+                                             )
+                                             .then(
+                                                 Commands.argument("start", IntegerArgumentType.integer())
+                                                     .executes(
+-                                                        c -> manipulateData(
++                                                        c -> manipulateDataFromAccessor(
+                                                             c,
+                                                             targetProvider,
+                                                             manipulator,
+-                                                            stringifyTagList(
+-                                                                resolveSourcePath(c, sourceProvider),
+-                                                                str -> substring(str, IntegerArgumentType.getInteger(c, "start"))
+-                                                            )
++                                                            sourceProvider,
++                                                            true,
++                                                            null,
++                                                            IntegerArgumentType.getInteger(c, "start"),
++                                                            null
+                                                         )
+                                                     )
+                                                     .then(
+                                                         Commands.argument("end", IntegerArgumentType.integer())
+                                                             .executes(
+-                                                                c -> manipulateData(
++                                                                c -> manipulateDataFromAccessor(
+                                                                     c,
+                                                                     targetProvider,
+                                                                     manipulator,
+-                                                                    stringifyTagList(
+-                                                                        resolveSourcePath(c, sourceProvider),
+-                                                                        str -> substring(
+-                                                                            str,
+-                                                                            IntegerArgumentType.getInteger(c, "start"),
+-                                                                            IntegerArgumentType.getInteger(c, "end")
+-                                                                        )
+-                                                                    )
++                                                                    sourceProvider,
++                                                                    true,
++                                                                    null,
++                                                                    IntegerArgumentType.getInteger(c, "start"),
++                                                                    IntegerArgumentType.getInteger(c, "end")
+                                                                 )
+                                                             )
+                                                     )
+@@ -270,8 +266,20 @@ public class DataCommands {
+                                 output.accept(
+                                     Commands.literal("float")
+                                         .then(Commands.argument("provider", ResourceOrIdArgument.floatProvider(buildContext)).executes(c -> {
+-                                            LootContext lootContext = contextDecorator.createContext(c);
+                                             Holder<ContextFloatProvider> provider = ResourceOrIdArgument.getFloatProvider(c, "provider");
++                                            if (!contextDecorator.isContextOwnedByCurrentThread(c)) {
++                                                contextDecorator.dispatchToContextRegion(c, () -> {
++                                                    try {
++                                                        LootContext lootContext = contextDecorator.createContext(c);
++                                                        float value = provider.value().getFloat(lootContext);
++                                                        manipulateData(c, targetProvider, manipulator, List.of(FloatTag.valueOf(value)));
++                                                    } catch (CommandSyntaxException ex) {
++                                                        c.getSource().sendFailure((Component) ex.getRawMessage());
++                                                    }
++                                                });
++                                                return 0;
++                                            }
++                                            LootContext lootContext = contextDecorator.createContext(c);
+                                             float value = provider.value().getFloat(lootContext);
+                                             return manipulateData(c, targetProvider, manipulator, List.of(FloatTag.valueOf(value)));
+                                         }))
+@@ -279,8 +287,20 @@ public class DataCommands {
+                                 output.accept(
+                                     Commands.literal("integer")
+                                         .then(Commands.argument("provider", ResourceOrIdArgument.intProvider(buildContext)).executes(c -> {
+-                                            LootContext lootContext = contextDecorator.createContext(c);
+                                             Holder<ContextIntProvider> provider = ResourceOrIdArgument.getIntProvider(c, "provider");
++                                            if (!contextDecorator.isContextOwnedByCurrentThread(c)) {
++                                                contextDecorator.dispatchToContextRegion(c, () -> {
++                                                    try {
++                                                        LootContext lootContext = contextDecorator.createContext(c);
++                                                        int value = provider.value().getInt(lootContext);
++                                                        manipulateData(c, targetProvider, manipulator, List.of(IntTag.valueOf(value)));
++                                                    } catch (CommandSyntaxException ex) {
++                                                        c.getSource().sendFailure((Component) ex.getRawMessage());
++                                                    }
++                                                });
++                                                return 0;
++                                            }
++                                            LootContext lootContext = contextDecorator.createContext(c);
+                                             int value = provider.value().getInt(lootContext);
+                                             return manipulateData(c, targetProvider, manipulator, List.of(IntTag.valueOf(value)));
+                                         }))
+@@ -337,14 +357,73 @@ public class DataCommands {
+         return sourcePath.get(source.getData());
+     }
+ 
+-    private static int manipulateData(
++    // GoldLeaf start - GLF-11 2-phase Read-Then-Write cross-region /data routing (F-001, S-005)
++    private static int manipulateDataFromAccessor(
+         final CommandContext<CommandSourceStack> context,
+         final ArgProvider<DataAccessor> targetProvider,
+         final DataCommands.DataManipulator manipulator,
++        final ArgProvider<DataAccessor> sourceProvider,
++        final boolean hasSourcePath,
++        final DataCommands.@org.jspecify.annotations.Nullable StringProcessor directStringProcessor,
++        final @org.jspecify.annotations.Nullable Integer startIdx,
++        final @org.jspecify.annotations.Nullable Integer endIdx
++    ) throws CommandSyntaxException {
++        final DataAccessor sourceAccessor = sourceProvider.access(context);
++        final DataAccessor targetAccessor = targetProvider.access(context);
++        final NbtPathArgument.NbtPath sourcePath = hasSourcePath ? NbtPathArgument.getPath(context, "sourcePath") : null;
++        final NbtPathArgument.NbtPath targetPath = NbtPathArgument.getPath(context, "targetPath");
++        final DataCommands.StringProcessor stringProc;
++        if (directStringProcessor != null) {
++            stringProc = directStringProcessor;
++        } else if (startIdx != null && endIdx != null) {
++            stringProc = str -> substring(str, startIdx, endIdx);
++        } else if (startIdx != null) {
++            stringProc = str -> substring(str, startIdx);
++        } else {
++            stringProc = null;
++        }
++
++        if (sourceAccessor.isOwnedByCurrentThread() && targetAccessor.isOwnedByCurrentThread()) {
++            final List<Tag> raw = sourcePath != null ? sourcePath.get(sourceAccessor.getData()) : Collections.singletonList(sourceAccessor.getData());
++            final List<Tag> prepared = stringProc != null ? stringifyTagList(raw, stringProc) : raw;
++            return applyManipulateOnOwningThread(context, targetAccessor, targetPath, manipulator, prepared);
++        }
++
++        final CommandSourceStack cmdSource = context.getSource();
++        sourceAccessor.executeOnOwningThread(() -> {
++            final List<Tag> snapshot;
++            try {
++                final List<Tag> raw = sourcePath != null ? sourcePath.get(sourceAccessor.getData()) : Collections.singletonList(sourceAccessor.getData());
++                final List<Tag> prepared = stringProc != null ? stringifyTagList(raw, stringProc) : raw;
++                snapshot = new ArrayList<>(prepared.size());
++                for (final Tag t : prepared) {
++                    snapshot.add(t.copy());
++                }
++            } catch (final CommandSyntaxException ex) {
++                cmdSource.sendFailure((Component) ex.getRawMessage());
++                cmdSource.callback().onFailure();
++                return;
++            }
++            targetAccessor.executeOnOwningThread(() -> {
++                try {
++                    final int res = applyManipulateOnOwningThread(context, targetAccessor, targetPath, manipulator, snapshot);
++                    cmdSource.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    cmdSource.sendFailure((Component) ex.getRawMessage());
++                    cmdSource.callback().onFailure();
++                }
++            }, () -> cmdSource.callback().onFailure());
++        }, () -> cmdSource.callback().onFailure());
++        return 0;
++    }
++
++    private static int applyManipulateOnOwningThread(
++        final CommandContext<CommandSourceStack> context,
++        final DataAccessor target,
++        final NbtPathArgument.NbtPath targetPath,
++        final DataCommands.DataManipulator manipulator,
+         final List<Tag> source
+     ) throws CommandSyntaxException {
+-        DataAccessor target = targetProvider.access(context);
+-        NbtPathArgument.NbtPath targetPath = NbtPathArgument.getPath(context, "targetPath");
+         CompoundTag targetData = target.getData();
+         int result = manipulator.modify(context, targetData, targetPath, source);
+         if (result == 0) {
+@@ -355,8 +434,49 @@ public class DataCommands {
+         context.getSource().sendSuccess(() -> target.getModifiedSuccess(), true);
+         return result;
+     }
++    // GoldLeaf end
++
++    private static int manipulateData(
++        final CommandContext<CommandSourceStack> context,
++        final ArgProvider<DataAccessor> targetProvider,
++        final DataCommands.DataManipulator manipulator,
++        final List<Tag> source
++    ) throws CommandSyntaxException {
++        DataAccessor target = targetProvider.access(context);
++        NbtPathArgument.NbtPath targetPath = NbtPathArgument.getPath(context, "targetPath");
++        if (target.isOwnedByCurrentThread()) {
++            return applyManipulateOnOwningThread(context, target, targetPath, manipulator, source);
++        }
++        final List<Tag> sourceCopy = new ArrayList<>(source.size());
++        for (final Tag t : source) {
++            sourceCopy.add(t.copy());
++        }
++        final CommandSourceStack cmdSource = context.getSource();
++        target.executeOnOwningThread(() -> {
++            try {
++                final int res = applyManipulateOnOwningThread(context, target, targetPath, manipulator, sourceCopy);
++                cmdSource.callback().onSuccess(res);
++            } catch (final CommandSyntaxException ex) {
++                cmdSource.sendFailure((Component) ex.getRawMessage());
++                cmdSource.callback().onFailure();
++            }
++        }, () -> cmdSource.callback().onFailure());
++        return 0;
++    }
+ 
+     private static int removeData(final CommandSourceStack source, final DataAccessor accessor, final NbtPathArgument.NbtPath path) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread()) {
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int count = removeData(source, accessor, path);
++                    source.callback().onSuccess(count);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> source.callback().onFailure());
++            return 0;
++        }
+         CompoundTag result = accessor.getData();
+         int count = path.remove(result);
+         if (count == 0) {
+@@ -380,6 +500,18 @@ public class DataCommands {
+     }
+ 
+     private static int getData(final CommandSourceStack source, final DataAccessor accessor, final NbtPathArgument.NbtPath path) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread()) {
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int res = getData(source, accessor, path);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> source.callback().onFailure());
++            return 0;
++        }
+         Tag tag = getSingleTag(path, accessor);
+ 
+         int result = switch (tag) {
+@@ -395,6 +527,18 @@ public class DataCommands {
+     }
+ 
+     private static int getNumeric(final CommandSourceStack source, final DataAccessor accessor, final NbtPathArgument.NbtPath path, final double scale) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread()) {
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int res = getNumeric(source, accessor, path, scale);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> source.callback().onFailure());
++            return 0;
++        }
+         if (getSingleTag(path, accessor) instanceof NumericTag numericTag) {
+             int result = Mth.floor(numericTag.doubleValue() * scale);
+             source.sendSuccess(() -> accessor.getPrintSuccess(path, scale, result), false);
+@@ -405,17 +549,41 @@ public class DataCommands {
+     }
+ 
+     private static int getData(final CommandSourceStack source, final DataAccessor accessor) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread()) {
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int res = getData(source, accessor);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> source.callback().onFailure());
++            return 0;
++        }
+         CompoundTag data = accessor.getData();
+         source.sendSuccess(() -> accessor.getPrintSuccess(data), false);
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+     private static int mergeData(final CommandSourceStack source, final DataAccessor accessor, final CompoundTag nbt) throws CommandSyntaxException {
+-        CompoundTag old = accessor.getData();
+         if (NbtPathArgument.NbtPath.isTooDeep(nbt, 0)) {
+             throw NbtPathArgument.ERROR_DATA_TOO_DEEP.create();
+         }
+-
++        if (!accessor.isOwnedByCurrentThread()) {
++            final CompoundTag nbtCopy = nbt.copy();
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int res = mergeData(source, accessor, nbtCopy);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> source.callback().onFailure());
++            return 0;
++        }
++        CompoundTag old = accessor.getData();
+         CompoundTag result = old.copy().merge(nbt);
+         if (old.equals(result)) {
+             throw ERROR_MERGE_UNCHANGED.create();
+diff --git a/net/minecraft/server/commands/data/EntityDataAccessor.java b/net/minecraft/server/commands/data/EntityDataAccessor.java
+index d8cacf975c2c35e5fe7370bd5b007fbe0d4bd031..856eb5a5a700a960a626d7c2b2984e2d11559e78 100644
+--- a/net/minecraft/server/commands/data/EntityDataAccessor.java
++++ b/net/minecraft/server/commands/data/EntityDataAccessor.java
+@@ -68,4 +68,31 @@ public class EntityDataAccessor implements DataAccessor {
+             "commands.data.entity.get", path.asString(), this.entity.getDisplayName(), String.format(Locale.ROOT, "%.2f", scale), value
+         );
+     }
++
++    // GoldLeaf start - GLF-11 region-safe entity NBT access (F-001)
++    @Override
++    public boolean isOwnedByCurrentThread() {
++        return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.entity);
++    }
++
++    @Override
++    public void executeOnOwningThread(final Runnable action, final Runnable onUnavailable) {
++        if (this.isOwnedByCurrentThread()) {
++            if (this.entity.isRemoved()) {
++                onUnavailable.run();
++            } else {
++                action.run();
++            }
++            return;
++        }
++        final boolean scheduled = this.entity.getBukkitEntity().taskScheduler.schedule(
++            (Entity e) -> action.run(),
++            (Entity e) -> onUnavailable.run(),
++            1L
++        );
++        if (!scheduled) {
++            onUnavailable.run();
++        }
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/item/BlockItemAccessor.java b/net/minecraft/server/commands/item/BlockItemAccessor.java
+index 1be0095d09f1512688ef57058980d8ef93a0dd3e..d0e4ce76c8de77ba596857e1a749b9e4639175e1 100644
+--- a/net/minecraft/server/commands/item/BlockItemAccessor.java
++++ b/net/minecraft/server/commands/item/BlockItemAccessor.java
+@@ -70,4 +70,64 @@ public record BlockItemAccessor(BlockPos pos) implements ItemAccessor<BlockPos>
+             throw exceptionType.create(pos.getX(), pos.getY(), pos.getZ());
+         }
+     }
++
++    // GoldLeaf start - GLF-11 owning-region chunk routing for block container /item access (F-001, S-005)
++    @Override
++    public boolean isOwnedByCurrentThread(final CommandSourceStack source) {
++        return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(source.getLevel(), this.pos);
++    }
++
++    @Override
++    public void readItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final java.util.function.Consumer<java.util.List<ItemStack>> onItems,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        if (this.isOwnedByCurrentThread(source)) {
++            ItemAccessor.super.readItemsAsync(source, slotSource, onItems, onError);
++            return;
++        }
++        final net.minecraft.server.level.ServerLevel level = source.getLevel();
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++            level,
++            this.pos.getX() >> 4,
++            this.pos.getZ() >> 4,
++            () -> {
++                if (!level.isLoaded(this.pos)) {
++                    onError.accept(ItemCommands.ERROR_SOURCE_NOT_A_CONTAINER.create(this.pos.getX(), this.pos.getY(), this.pos.getZ()));
++                    return;
++                }
++                ItemAccessor.super.readItemsAsync(source, slotSource, onItems, onError);
++            }
++        );
++    }
++
++    @Override
++    public void setItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final ItemAccessor.SetterFunction<BlockPos> function,
++        final Runnable onComplete,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        if (this.isOwnedByCurrentThread(source)) {
++            ItemAccessor.super.setItemsAsync(source, slotSource, function, onComplete, onError);
++            return;
++        }
++        final net.minecraft.server.level.ServerLevel level = source.getLevel();
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++            level,
++            this.pos.getX() >> 4,
++            this.pos.getZ() >> 4,
++            () -> {
++                if (!level.isLoaded(this.pos)) {
++                    onError.accept(ItemCommands.ERROR_TARGET_NOT_A_CONTAINER.create(this.pos.getX(), this.pos.getY(), this.pos.getZ()));
++                    return;
++                }
++                ItemAccessor.super.setItemsAsync(source, slotSource, function, onComplete, onError);
++            }
++        );
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/item/EntityItemAccessor.java b/net/minecraft/server/commands/item/EntityItemAccessor.java
+index 83494b342ecda35134a8e8e2c2a9c30e336a0d2f..6b118678e7453c56992474a7c9323229a6b59c58 100644
+--- a/net/minecraft/server/commands/item/EntityItemAccessor.java
++++ b/net/minecraft/server/commands/item/EntityItemAccessor.java
+@@ -73,4 +73,111 @@ public record EntityItemAccessor(Collection<? extends Entity> entities) implemen
+     public int getModifySuccess(final CommandSourceStack source, final CommandResponseTracker<Entity> tracker) throws CommandSyntaxException {
+         return tracker.sendFeedback(source, true, RESPONSE_MODIFY);
+     }
++
++    // GoldLeaf start - GLF-11 owning-region entity routing for /item (F-001, S-005)
++    @Override
++    public boolean isOwnedByCurrentThread(final CommandSourceStack source) {
++        for (final Entity entity : this.entities) {
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    @Override
++    public void readItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final java.util.function.Consumer<List<ItemStack>> onItems,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        if (this.isOwnedByCurrentThread(source)) {
++            ItemAccessor.super.readItemsAsync(source, slotSource, onItems, onError);
++            return;
++        }
++        final List<Entity> list = new ArrayList<>(this.entities);
++        if (list.isEmpty()) {
++            onItems.accept(List.of());
++            return;
++        }
++        @SuppressWarnings("unchecked")
++        final List<ItemStack>[] slotsPerEntity = new List[list.size()];
++        final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(list.size());
++        for (int i = 0; i < list.size(); i++) {
++            final int idx = i;
++            final Entity entity = list.get(i);
++            final Runnable finishOne = () -> {
++                if (remaining.decrementAndGet() == 0) {
++                    final List<ItemStack> combined = new ArrayList<>();
++                    for (final List<ItemStack> part : slotsPerEntity) {
++                        if (part != null) {
++                            combined.addAll(part);
++                        }
++                    }
++                    onItems.accept(combined);
++                }
++            };
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                slotsPerEntity[idx] = ItemCommands.getSlotsFromProvider(source, entity, slotSource).itemCopies().toList();
++                finishOne.run();
++            } else {
++                final boolean scheduled = entity.getBukkitEntity().taskScheduler.schedule((Entity e) -> {
++                    slotsPerEntity[idx] = ItemCommands.getSlotsFromProvider(source, e, slotSource).itemCopies().toList();
++                    finishOne.run();
++                }, (Entity e) -> finishOne.run(), 1L);
++                if (!scheduled) {
++                    finishOne.run();
++                }
++            }
++        }
++    }
++
++    @Override
++    public void setItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final ItemAccessor.SetterFunction<Entity> function,
++        final Runnable onComplete,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        if (this.isOwnedByCurrentThread(source)) {
++            ItemAccessor.super.setItemsAsync(source, slotSource, function, onComplete, onError);
++            return;
++        }
++        final List<Entity> list = new ArrayList<>(this.entities);
++        if (list.isEmpty()) {
++            onComplete.run();
++            return;
++        }
++        final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(list.size());
++        final Runnable finishOne = () -> {
++            if (remaining.decrementAndGet() == 0) {
++                onComplete.run();
++            }
++        };
++        for (final Entity entity : list) {
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                final SlotCollection targetSlots = ItemCommands.getSlotsFromProvider(source, entity, slotSource);
++                final int updatedSlots = function.apply(entity, targetSlots);
++                if (updatedSlots > 0 && entity instanceof ServerPlayer serverPlayer) {
++                    serverPlayer.containerMenu.broadcastChanges();
++                }
++                finishOne.run();
++            } else {
++                final boolean scheduled = entity.getBukkitEntity().taskScheduler.schedule((Entity e) -> {
++                    final SlotCollection targetSlots = ItemCommands.getSlotsFromProvider(source, e, slotSource);
++                    final int updatedSlots = function.apply(e, targetSlots);
++                    if (updatedSlots > 0 && e instanceof ServerPlayer serverPlayer) {
++                        serverPlayer.containerMenu.broadcastChanges();
++                    }
++                    finishOne.run();
++                }, (Entity e) -> finishOne.run(), 1L);
++                if (!scheduled) {
++                    finishOne.run();
++                }
++            }
++        }
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/item/ItemAccessor.java b/net/minecraft/server/commands/item/ItemAccessor.java
+index 890c441cf5a8b55a10d7fdc10fe240988595319d..fc004158b6938184ce0845128f4ceffe205642bf 100644
+--- a/net/minecraft/server/commands/item/ItemAccessor.java
++++ b/net/minecraft/server/commands/item/ItemAccessor.java
+@@ -21,4 +21,38 @@ public interface ItemAccessor<Target> {
+     interface SetterFunction<Target> {
+         int apply(Target target, SlotCollection slots);
+     }
++
++    // GoldLeaf start - GLF-11 region-safe ownership check & async dispatch for /item (F-001, S-005)
++    default boolean isOwnedByCurrentThread(final CommandSourceStack source) {
++        return true;
++    }
++
++    default void readItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final java.util.function.Consumer<java.util.List<ItemStack>> onItems,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        try {
++            onItems.accept(this.getSlots(source, slotSource).itemCopies().toList());
++        } catch (final CommandSyntaxException ex) {
++            onError.accept(ex);
++        }
++    }
++
++    default void setItemsAsync(
++        final CommandSourceStack source,
++        final SlotSource slotSource,
++        final ItemAccessor.SetterFunction<Target> function,
++        final Runnable onComplete,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        try {
++            this.setItems(source, slotSource, function);
++            onComplete.run();
++        } catch (final CommandSyntaxException ex) {
++            onError.accept(ex);
++        }
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/server/commands/item/ItemCommands.java b/net/minecraft/server/commands/item/ItemCommands.java
+index 51f14da4a05d65d242fc32cabd8236498fa5902c..fac956376153977abd4a9c4df71e57c8911fa62b 100644
+--- a/net/minecraft/server/commands/item/ItemCommands.java
++++ b/net/minecraft/server/commands/item/ItemCommands.java
+@@ -115,28 +115,27 @@ public class ItemCommands {
+                             p -> p.then(
+                                 Commands.argument("sourceSlots", SlotSourceArgument.slotSource(context))
+                                     .executes(
+-                                        c -> setItems(
++                                        c -> setItemsFromSource(
+                                             c.getSource(),
+                                             targetProvider.access(c),
+                                             SlotSourceArgument.getSlotSource(c, "slots"),
+                                             distributor,
+-                                            getItems(c.getSource(), sourceProvider.access(c), SlotSourceArgument.getSlotSource(c, "sourceSlots"), null)
++                                            sourceProvider.access(c),
++                                            SlotSourceArgument.getSlotSource(c, "sourceSlots"),
++                                            null
+                                         )
+                                     )
+                                     .then(
+                                         Commands.argument("modifier", ResourceOrIdArgument.lootModifier(context))
+                                             .executes(
+-                                                c -> setItems(
++                                                c -> setItemsFromSource(
+                                                     (CommandSourceStack)c.getSource(),
+                                                     targetProvider.access(c),
+                                                     SlotSourceArgument.getSlotSource(c, "slots"),
+                                                     distributor,
+-                                                    getItems(
+-                                                        (CommandSourceStack)c.getSource(),
+-                                                        sourceProvider.access(c),
+-                                                        SlotSourceArgument.getSlotSource(c, "sourceSlots"),
+-                                                        ResourceOrIdArgument.getLootModifier(c, "modifier")
+-                                                    )
++                                                    sourceProvider.access(c),
++                                                    SlotSourceArgument.getSlotSource(c, "sourceSlots"),
++                                                    ResourceOrIdArgument.getLootModifier(c, "modifier")
+                                                 )
+                                             )
+                                     )
+@@ -189,6 +188,46 @@ public class ItemCommands {
+         return ItemProvider.of(items).orElseProvide(ItemStack.EMPTY);
+     }
+ 
++    // GoldLeaf start - GLF-11 2-phase Read-Then-Write cross-region /item routing (F-001, S-005)
++    private static int setItemsFromSource(
++        final CommandSourceStack source,
++        final ItemAccessor<?> targetAccessor,
++        final SlotSourceArgument.Result targetSlots,
++        final ItemCommands.ItemDistributor distributor,
++        final ItemAccessor<?> sourceAccessor,
++        final SlotSourceArgument.Result sourceSlots,
++        final @Nullable Holder<LootItemFunction> modifier
++    ) throws CommandSyntaxException {
++        if (sourceAccessor.isOwnedByCurrentThread(source) && targetAccessor.isOwnedByCurrentThread(source)) {
++            final Collection<ItemStack> items = getItems(source, sourceAccessor, sourceSlots, modifier);
++            return setItems(source, targetAccessor, targetSlots, distributor, items);
++        }
++        sourceAccessor.readItemsAsync(source, sourceSlots.value(), rawItems -> {
++            final List<ItemStack> prepared = modifier != null
++                ? rawItems.stream().map(applyModifier(source, modifier.value())).toList()
++                : rawItems;
++            if (prepared.isEmpty()) {
++                final CommandSyntaxException ex = sourceSlots.name()
++                    .map(ERROR_SOURCE_INAPPLICABLE_SLOT::create)
++                    .orElseGet(ERROR_SOURCE_INAPPLICABLE_UNNAMED_SLOT::create);
++                source.sendFailure((Component) ex.getRawMessage());
++                source.callback().onFailure();
++                return;
++            }
++            try {
++                setItems(source, targetAccessor, targetSlots, distributor.apply(prepared), null);
++            } catch (final CommandSyntaxException ex) {
++                source.sendFailure((Component) ex.getRawMessage());
++                source.callback().onFailure();
++            }
++        }, ex -> {
++            source.sendFailure((Component) ex.getRawMessage());
++            source.callback().onFailure();
++        });
++        return 0;
++    }
++    // GoldLeaf end
++
+     private static <Target> int setItems(
+         final CommandSourceStack source,
+         final ItemAccessor<Target> accessor,
+@@ -196,6 +235,42 @@ public class ItemCommands {
+         final ItemProvider items,
+         final @Nullable ItemStack knownItem
+     ) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread(source)) {
++            final java.util.concurrent.atomic.AtomicInteger selectedCount = new java.util.concurrent.atomic.AtomicInteger();
++            final CommandResponseTracker<Target> tracker = CommandResponseTracker.create();
++            accessor.setItemsAsync(source, slotSource.value(), (target, slots) -> {
++                final MutableInt localCount = new MutableInt();
++                final SlotSelector slotSelector = SlotSelector.tracking(localCount);
++                final int count;
++                synchronized (tracker) {
++                    items.restart();
++                    count = slots.replaceSlotItems(items, slotSelector);
++                    tracker.track(target, count);
++                }
++                selectedCount.addAndGet(localCount.intValue());
++                return count;
++            }, () -> {
++                if (selectedCount.get() == 0) {
++                    final CommandSyntaxException ex = slotSource.name()
++                        .map(ERROR_TARGET_INAPPLICABLE_SLOT::create)
++                        .orElseGet(ERROR_TARGET_INAPPLICABLE_UNNAMED_SLOT::create);
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                    return;
++                }
++                try {
++                    final int res = accessor.getReplaceSuccess(source, tracker, knownItem);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, ex -> {
++                source.sendFailure((Component) ex.getRawMessage());
++                source.callback().onFailure();
++            });
++            return 0;
++        }
+         MutableInt selectedCount = new MutableInt();
+         SlotSelector slotSelector = SlotSelector.tracking(selectedCount);
+         CommandResponseTracker<Target> tracker = CommandResponseTracker.create();
+@@ -240,6 +315,42 @@ public class ItemCommands {
+         final SlotSourceArgument.Result slotSource,
+         final Holder<LootItemFunction> modifier
+     ) throws CommandSyntaxException {
++        if (!accessor.isOwnedByCurrentThread(source)) {
++            final java.util.concurrent.atomic.AtomicInteger selectedCount = new java.util.concurrent.atomic.AtomicInteger();
++            final CommandResponseTracker<Target> tracker = CommandResponseTracker.create();
++            accessor.setItemsAsync(source, slotSource.value(), (target, slots) -> {
++                final MutableInt localCount = new MutableInt();
++                final SlotSelector slotSelector = SlotSelector.tracking(SlotSelector.NON_EMPTY_SLOTS, localCount);
++                final CountingModifier countingModifier = new CountingModifier(applyModifier(source, modifier.value()));
++                slots.modifySlots(countingModifier, slotSelector);
++                final int count = countingModifier.updatedCount();
++                selectedCount.addAndGet(localCount.intValue());
++                synchronized (tracker) {
++                    tracker.track(target, count);
++                }
++                return count;
++            }, () -> {
++                if (selectedCount.get() == 0) {
++                    final CommandSyntaxException ex = slotSource.name()
++                        .map(ERROR_TARGET_INAPPLICABLE_SLOT::create)
++                        .orElseGet(ERROR_TARGET_INAPPLICABLE_UNNAMED_SLOT::create);
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                    return;
++                }
++                try {
++                    final int res = accessor.getModifySuccess(source, tracker);
++                    source.callback().onSuccess(res);
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, ex -> {
++                source.sendFailure((Component) ex.getRawMessage());
++                source.callback().onFailure();
++            });
++            return 0;
++        }
+         MutableInt selectedCount = new MutableInt();
+         SlotSelector slotSelector = SlotSelector.tracking(SlotSelector.NON_EMPTY_SLOTS, selectedCount);
+         CountingModifier countingModifier = new CountingModifier(applyModifier(source, modifier.value()));
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index b392da3e156ec02a3f0b96801cc36783532b0f75..20e9d161671f712663f38cdc008037a4870be623 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -3448,7 +3448,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 ServerLevel.this.getWaypointManager().untrackWaypoint(waypoint);
+             }
+ 
+-            //ServerLevel.this.getScoreboard().entityRemoved(entity); // Folia - region threading
++            ServerLevel.this.getScoreboard().entityRemoved(entity); // GoldLeaf - GLF-11 prevent dead entity UUID leak in concurrent scoreboard
+         }
+ 
+         @Override
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 5a6d6bc1a4c81f6309d9b68c7dd7c0d1dd262816..8bdb320c9ae4bec6761577b83274db116e46521c 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -302,7 +302,7 @@ public abstract class PlayerList {
+         if (!seamlessShardHandoff) {
+             player.getRecipeBook().sendInitialRecipeBook(player);
+         }
+-        //this.updateEntireScoreboard(level.getScoreboard(), player); // Folia - region threading
++        this.updateEntireScoreboard(level.getScoreboard(), player); // GoldLeaf - GLF-11 sync concurrent scoreboard to joining player
+         this.server.invalidateStatus();
+         MutableComponent component;
+         if (player.getGameProfile().name().equalsIgnoreCase(oldName)) {
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index b455050c16946f54fc1d9893173777e39baf4290..e5f7e6bc4d13b4ac120f090894b7a7d84a68da30 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -16,112 +16,209 @@ import net.minecraft.world.waypoints.WaypointManager;
+ import net.minecraft.world.waypoints.WaypointTransmitter;
+ 
+ public class ServerWaypointManager implements WaypointManager<WaypointTransmitter> {
+-    private final Set<WaypointTransmitter> waypoints = new HashSet<>();
+-    private final Set<ServerPlayer> players = new HashSet<>();
+-    private final Table<ServerPlayer, WaypointTransmitter, WaypointTransmitter.Connection> connections = HashBasedTable.create();
++    // GoldLeaf start - GLF-11 lock-free concurrent waypoint manager & owning-region per-player connections (F-001)
++    private final Set<WaypointTransmitter> waypoints = java.util.concurrent.ConcurrentHashMap.newKeySet();
++    private final Set<ServerPlayer> players = java.util.concurrent.ConcurrentHashMap.newKeySet();
++    private final Map<ServerPlayer, Map<WaypointTransmitter, WaypointTransmitter.Connection>> connections = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<java.util.UUID, io.papermc.paper.spi.PaperCommandContinuationSpi.WaypointSnapshot> snapshots = new java.util.concurrent.ConcurrentHashMap<>();
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+-    public boolean locatorBarEnabled; // Avoid a gamerule lookup for each player
++    public volatile boolean locatorBarEnabled; // Avoid a gamerule lookup for each player
+ 
+     public ServerWaypointManager(net.minecraft.server.level.ServerLevel serverLevel) {
+         this.locatorBarEnabled = serverLevel.getGameRules().get(GameRules.LOCATOR_BAR);
+     }
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+ 
++    private void publishSnapshot(final WaypointTransmitter waypoint) {
++        if (waypoint instanceof net.minecraft.world.entity.LivingEntity living) {
++            final net.minecraft.world.scores.Team team = living.getTeam();
++            this.snapshots.put(
++                living.getUUID(),
++                new io.papermc.paper.spi.PaperCommandContinuationSpi.WaypointSnapshot(
++                    living.getUUID(),
++                    living.getX(),
++                    living.getY(),
++                    living.getZ(),
++                    waypoint.isTransmittingWaypoint(),
++                    team != null ? team.getName() : null,
++                    waypoint.waypointIcon()
++                )
++            );
++        }
++    }
++
++    public io.papermc.paper.spi.PaperCommandContinuationSpi.@org.jspecify.annotations.Nullable WaypointSnapshot getWaypointSnapshot(final java.util.UUID entityId) {
++        return entityId == null ? null : this.snapshots.get(entityId);
++    }
++
+     @Override
+     public void trackWaypoint(final WaypointTransmitter waypoint) {
+-        // Folia - region threading
++        this.waypoints.add(waypoint);
++        this.publishSnapshot(waypoint);
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        for (final ServerPlayer player : this.players) {
++            this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
++        }
+     }
+ 
+     @Override
+     public void updateWaypoint(final WaypointTransmitter waypoint) {
+-        if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+-        if (this.waypoints.contains(waypoint)) {
+-            Map<ServerPlayer, WaypointTransmitter.Connection> playerConnection = Tables.transpose(this.connections).row(waypoint);
+-            SetView<ServerPlayer> potentialPlayers = Sets.difference(this.players, playerConnection.keySet());
+-
+-            for (Entry<ServerPlayer, WaypointTransmitter.Connection> waypointConnection : ImmutableSet.copyOf(playerConnection.entrySet())) {
+-                this.updateConnection(waypointConnection.getKey(), waypoint, waypointConnection.getValue());
+-            }
+-
+-            for (ServerPlayer player : potentialPlayers) {
+-                this.createConnection(player, waypoint);
+-            }
++        if (!this.waypoints.contains(waypoint)) {
++            return;
++        }
++        this.publishSnapshot(waypoint);
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        for (final ServerPlayer player : this.players) {
++            this.scheduleForPlayer(player, sp -> {
++                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(sp);
++                final WaypointTransmitter.Connection existing = perPlayer != null ? perPlayer.get(waypoint) : null;
++                if (existing != null) {
++                    this.updateConnection(sp, waypoint, existing);
++                } else {
++                    this.createConnection(sp, waypoint);
++                }
++            });
+         }
+     }
+ 
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
+-        this.connections.column(waypoint).forEach((player, connection) -> connection.disconnect());
+-        Tables.transpose(this.connections).row(waypoint).clear();
+         this.waypoints.remove(waypoint);
++        if (waypoint instanceof net.minecraft.world.entity.LivingEntity living) {
++            this.snapshots.remove(living.getUUID());
++        }
++        for (final ServerPlayer player : this.players) {
++            this.scheduleForPlayer(player, sp -> {
++                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(sp);
++                if (perPlayer != null) {
++                    final WaypointTransmitter.Connection removed = perPlayer.remove(waypoint);
++                    if (removed != null) {
++                        removed.disconnect();
++                    }
++                }
++            });
++        }
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        this.players.add(player);
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        this.scheduleForPlayer(player, sp -> {
++            for (final WaypointTransmitter waypoint : this.waypoints) {
++                this.createConnection(sp, waypoint);
++            }
++        });
+     }
+ 
+     public void updatePlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        this.scheduleForPlayer(player, sp -> {
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
++                this.connections.computeIfAbsent(sp, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
++            for (final WaypointTransmitter waypoint : this.waypoints) {
++                final WaypointTransmitter.Connection existing = perPlayer.get(waypoint);
++                if (existing != null) {
++                    this.updateConnection(sp, waypoint, existing);
++                } else {
++                    this.createConnection(sp, waypoint);
++                }
++            }
++        });
+     }
+ 
+     public void removePlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        this.players.remove(player);
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> removed = this.connections.remove(player);
++        if (removed != null) {
++            this.scheduleForPlayer(player, sp -> removed.values().forEach(WaypointTransmitter.Connection::disconnect));
++        }
+     }
+ 
+     public void breakAllConnections() {
+-        this.connections.values().forEach(WaypointTransmitter.Connection::disconnect);
++        for (final ServerPlayer player : this.players) {
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> removed = this.connections.remove(player);
++            if (removed != null) {
++                this.scheduleForPlayer(player, sp -> removed.values().forEach(WaypointTransmitter.Connection::disconnect));
++            }
++        }
+         this.connections.clear();
+     }
+ 
+     public void remakeConnections(final WaypointTransmitter waypoint) {
+-        if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+-        for (ServerPlayer player : this.players) {
+-            this.createConnection(player, waypoint);
++        this.publishSnapshot(waypoint);
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        for (final ServerPlayer player : this.players) {
++            this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
+         }
+     }
+ 
+     public Set<WaypointTransmitter> transmitters() {
+-        return this.waypoints;
++        return java.util.Collections.unmodifiableSet(this.waypoints);
++    }
++
++    private void scheduleForPlayer(final ServerPlayer player, final java.util.function.Consumer<ServerPlayer> action) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++            action.accept(player);
++        } else {
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute(action);
++        }
+     }
+ 
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+     // Avoid a gamerule lookup for each player
+     private boolean isLocatorBarEnabledFor(final ServerPlayer player) {
+-        return locatorBarEnabled;
++        return this.locatorBarEnabled;
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+     }
+ 
+     private void createConnection(final ServerPlayer player, final WaypointTransmitter waypoint) {
+-        if (player != waypoint) {
+-            if (isLocatorBarEnabledFor(player)) {
+-                waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(connection -> {
+-                    this.connections.put(player, waypoint, connection);
+-                    connection.connect();
+-                }, () -> {
+-                    WaypointTransmitter.Connection connection = this.connections.remove(player, waypoint);
+-                    if (connection != null) {
+-                        connection.disconnect();
+-                    }
+-                });
++        if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
++            if (waypoint instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
++                return;
+             }
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
++                this.connections.computeIfAbsent(player, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
++            waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(connection -> {
++                perPlayer.put(waypoint, connection);
++                connection.connect();
++            }, () -> {
++                final WaypointTransmitter.Connection connection = perPlayer.remove(waypoint);
++                if (connection != null) {
++                    connection.disconnect();
++                }
++            });
+         }
+     }
+ 
+     private void updateConnection(final ServerPlayer player, final WaypointTransmitter waypoint, final WaypointTransmitter.Connection connection) {
+-        if (player != waypoint) {
+-            if (isLocatorBarEnabledFor(player)) {
+-                if (!connection.isBroken()) {
+-                    connection.update();
+-                } else {
+-                    waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(newConnection -> {
+-                        newConnection.connect();
+-                        this.connections.put(player, waypoint, newConnection);
+-                    }, () -> {
+-                        connection.disconnect();
+-                        this.connections.remove(player, waypoint);
+-                    });
+-                }
++        if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
++            if (waypoint instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
++                return;
++            }
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
++                this.connections.computeIfAbsent(player, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
++            if (!connection.isBroken()) {
++                connection.update();
++            } else {
++                waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(newConnection -> {
++                    newConnection.connect();
++                    perPlayer.put(waypoint, newConnection);
++                }, () -> {
++                    connection.disconnect();
++                    perPlayer.remove(waypoint);
++                });
+             }
+         }
+     }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/world/level/storage/CommandStorage.java b/net/minecraft/world/level/storage/CommandStorage.java
+index c99b9001cefdf6992dfcbe90294f697fe3b2eb64..77f1b22e61174b1bf37117eefde82e3ec70e2c83 100644
+--- a/net/minecraft/world/level/storage/CommandStorage.java
++++ b/net/minecraft/world/level/storage/CommandStorage.java
+@@ -15,7 +15,7 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class CommandStorage {
+     private static final String COMMAND_STORAGE = "command_storage";
+-    private final Map<String, CommandStorage.Container> namespaces = new HashMap<>();
++    private final Map<String, CommandStorage.Container> namespaces = new java.util.concurrent.ConcurrentHashMap<>(); // GoldLeaf - GLF-11 region-safe command storage
+     private final SavedDataStorage savedDataStorage;
+ 
+     public CommandStorage(final SavedDataStorage savedDataStorage) {
+@@ -35,21 +35,15 @@ public class CommandStorage {
+ 
+         CommandStorage.Container newContainer = this.savedDataStorage.get(CommandStorage.Container.type(namespace));
+         if (newContainer != null) {
+-            this.namespaces.put(namespace, newContainer);
++            CommandStorage.Container existing = this.namespaces.putIfAbsent(namespace, newContainer);
++            return existing != null ? existing : newContainer;
+         }
+ 
+-        return newContainer;
++        return null;
+     }
+ 
+     private CommandStorage.Container getOrCreateContainer(final String namespace) {
+-        CommandStorage.Container container = this.namespaces.get(namespace);
+-        if (container != null) {
+-            return container;
+-        }
+-
+-        CommandStorage.Container newContainer = this.savedDataStorage.computeIfAbsent(CommandStorage.Container.type(namespace));
+-        this.namespaces.put(namespace, newContainer);
+-        return newContainer;
++        return this.namespaces.computeIfAbsent(namespace, ns -> this.savedDataStorage.computeIfAbsent(CommandStorage.Container.type(ns)));
+     }
+ 
+     public void set(final Identifier id, final CompoundTag contents) {
+@@ -68,11 +62,11 @@ public class CommandStorage {
+         private final Map<String, CompoundTag> storage;
+ 
+         private Container(final Map<String, CompoundTag> storage) {
+-            this.storage = new HashMap<>(storage);
++            this.storage = new java.util.concurrent.ConcurrentHashMap<>(storage); // GoldLeaf - GLF-11 region-safe storage container
+         }
+ 
+         private Container() {
+-            this(new HashMap<>());
++            this(new java.util.concurrent.ConcurrentHashMap<>());
+         }
+ 
+         public static SavedDataType<CommandStorage.Container> type(final String namespace) {
+@@ -83,14 +77,14 @@ public class CommandStorage {
+ 
+         public CompoundTag get(final String id) {
+             CompoundTag result = this.storage.get(id);
+-            return result != null ? result : new CompoundTag();
++            return result != null ? result.copy() : new CompoundTag(); // GoldLeaf - GLF-11 defensive copy prevents cross-region tag mutation race
+         }
+ 
+         public void put(final String id, final CompoundTag contents) {
+             if (contents.isEmpty()) {
+                 this.storage.remove(id);
+             } else {
+-                this.storage.put(id, contents);
++                this.storage.put(id, contents.copy()); // GoldLeaf - GLF-11 defensive copy prevents cross-region tag mutation race
+             }
+ 
+             this.setDirty();

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:45:53 -0600
+Subject: [PATCH] GoldLeaf: O(1) heightmap tag bitmask and fused empty-section
+ skip scan
+
+
+diff --git a/net/minecraft/core/Holder.java b/net/minecraft/core/Holder.java
+index 72582907823feecd39ba89e47e818d5a6b8e9051..c74a708c5a51638e4bb9e064d7a633b92fa03825 100644
+--- a/net/minecraft/core/Holder.java
++++ b/net/minecraft/core/Holder.java
+@@ -134,6 +134,12 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+     non-sealed class Reference<T> implements Holder<T> {
+         private final HolderOwner<T> owner;
+         private @Nullable Set<TagKey<T>> tags;
++        // GoldLeaf start - O(1) cached heightmap block-tag bitmask (refreshed on bindTags)
++        public static final int GOLDLEAF_HM_TAG_MOTION = 1;
++        public static final int GOLDLEAF_HM_TAG_MOTION_NO_LEAVES = 2;
++        public static final int GOLDLEAF_HM_TAG_BOUND = 4;
++        private byte goldleaf$blockHeightmapTagBits;
++        // GoldLeaf end - O(1) cached heightmap block-tag bitmask
+         private @Nullable DataComponentMap components;
+         private final Holder.Reference.Type type;
+         private @Nullable ResourceKey<T> key;
+@@ -252,8 +258,29 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+         }
+ 
+         void bindTags(final Collection<TagKey<T>> tags) {
+-            this.tags = it.unimi.dsi.fastutil.objects.ReferenceSets.unmodifiable(new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(tags)); // Paper - use reference set because TagKey are interned
++            final Set<TagKey<T>> tagSet = it.unimi.dsi.fastutil.objects.ReferenceSets.unmodifiable(new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(tags)); // Paper - use reference set because TagKey are interned
++            this.tags = tagSet;
++            // GoldLeaf start - O(1) cached heightmap block-tag bitmask (refreshed on datapack bindTags)
++            if (this.key != null && (Object) this.key.registryKey() == net.minecraft.core.registries.Registries.BLOCK) {
++                int bits = GOLDLEAF_HM_TAG_BOUND;
++                if (tagSet.contains(net.minecraft.tags.BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP)) {
++                    bits |= GOLDLEAF_HM_TAG_MOTION;
++                }
++                if (tagSet.contains(net.minecraft.tags.BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES)) {
++                    bits |= GOLDLEAF_HM_TAG_MOTION_NO_LEAVES;
++                }
++                this.goldleaf$blockHeightmapTagBits = (byte) bits;
++            } else {
++                this.goldleaf$blockHeightmapTagBits = 0;
++            }
++            // GoldLeaf end - O(1) cached heightmap block-tag bitmask
++        }
++
++        // GoldLeaf start - O(1) cached heightmap block-tag bitmask
++        public int goldleaf$getBlockHeightmapTagBits() {
++            return this.goldleaf$blockHeightmapTagBits;
+         }
++        // GoldLeaf end - O(1) cached heightmap block-tag bitmask
+ 
+         public void bindComponents(final DataComponentMap components) {
+             this.components = components;
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 5d8b9a2698c35c4cf3196b92810641283ee37592..477c6c9e74b83989dff01ab1e3bbdf4e0bbcdfcf 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -594,6 +594,39 @@ public abstract class BlockBehaviour implements FeatureElement {
+             return this.goldleaf$hasCustomUpdateShape;
+         }
+ 
++        // GoldLeaf start - O(1) 4-bit heightmap opacity mask (zero tag-set lookup)
++        public static final int GOLDLEAF_HM_WORLD_SURFACE = 1;
++        public static final int GOLDLEAF_HM_OCEAN_FLOOR = 2;
++        public static final int GOLDLEAF_HM_MOTION_BLOCKING = 4;
++        public static final int GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES = 8;
++
++        public final int goldleaf$getHeightmapMask() {
++            int mask = this.isAir ? 0 : GOLDLEAF_HM_WORLD_SURFACE;
++            final boolean hasFluid = !this.fluidState.isEmpty();
++            final int tagBits = this.reference.goldleaf$getBlockHeightmapTagBits();
++            if ((tagBits & Holder.Reference.GOLDLEAF_HM_TAG_BOUND) != 0) {
++                if ((tagBits & Holder.Reference.GOLDLEAF_HM_TAG_MOTION) != 0) {
++                    mask |= GOLDLEAF_HM_OCEAN_FLOOR | GOLDLEAF_HM_MOTION_BLOCKING;
++                } else if (hasFluid) {
++                    mask |= GOLDLEAF_HM_MOTION_BLOCKING;
++                }
++                if (hasFluid || (tagBits & Holder.Reference.GOLDLEAF_HM_TAG_MOTION_NO_LEAVES) != 0) {
++                    mask |= GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES;
++                }
++                return mask;
++            }
++            if (this.reference.is(net.minecraft.tags.BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP)) {
++                mask |= GOLDLEAF_HM_OCEAN_FLOOR | GOLDLEAF_HM_MOTION_BLOCKING;
++            } else if (hasFluid) {
++                mask |= GOLDLEAF_HM_MOTION_BLOCKING;
++            }
++            if (hasFluid || this.reference.is(net.minecraft.tags.BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES)) {
++                mask |= GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES;
++            }
++            return mask;
++        }
++        // GoldLeaf end - O(1) 4-bit heightmap opacity mask
++
+         protected BlockStateBase(final Block owner, final Property<?>[] propertyKeys, final Comparable<?>[] propertyValues) {
+             super(owner, propertyKeys, propertyValues);
+             // Paper start - optimise TypedInstance
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 2ace84c5435b879373b45ab29504183f2988fc82..46aca2c20d49457495561e2ba0aa224495342274 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -251,15 +251,21 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     public void goldleaf$updateHeightmaps(final int localX, final int y, final int localZ, final BlockState state) {
+         if (this.goldleaf$hmMotionBlocking != null) {
+-            this.goldleaf$hmMotionBlocking.update(localX, y, localZ, state);
+-            this.goldleaf$hmMotionBlockingNoLeaves.update(localX, y, localZ, state);
+-            this.goldleaf$hmOceanFloor.update(localX, y, localZ, state);
+-            this.goldleaf$hmWorldSurface.update(localX, y, localZ, state);
++            dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmaps(
++                this, localX, y, localZ, state,
++                this.goldleaf$hmMotionBlocking,
++                this.goldleaf$hmMotionBlockingNoLeaves,
++                this.goldleaf$hmOceanFloor,
++                this.goldleaf$hmWorldSurface
++            );
+         } else {
+-            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
+-            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
+-            this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
+-            this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
++            dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmaps(
++                this, localX, y, localZ, state,
++                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING),
++                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES),
++                this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR),
++                this.heightmaps.get(Heightmap.Types.WORLD_SURFACE)
++            );
+         }
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/Heightmap.java b/net/minecraft/world/level/levelgen/Heightmap.java
+index 7a0883dcb4b263171d767277e9e4d468a47026db..de135fbd3487bc69c11f23fdaf0afd950183dba1 100644
+--- a/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -26,7 +26,7 @@ import org.slf4j.Logger;
+ public class Heightmap {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final Predicate<BlockState> NOT_AIR = input -> !input.isAir();
+-    private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = state -> state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
++    private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = state -> (state.goldleaf$getHeightmapMask() & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0; // GoldLeaf - O(1) cached heightmap tag bitmask
+     private final int heightBits;
+     private final Predicate<BlockState> isOpaque;
+     private final ChunkAccess chunk;
+@@ -106,17 +106,60 @@ public class Heightmap {
+                 return true;
+             }
+         } else if (firstAvailable - 1 == localY) {
+-            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+-
+-            for (int y = localY - 1; y >= this.chunk.getMinY(); y--) {
+-                pos.set(localX, y, localZ);
+-                if (this.isOpaque.test(this.chunk.getBlockState(pos))) {
+-                    this.setHeight(localX, localZ, y + 1);
+-                    return true;
++            // GoldLeaf start - zero-alloc empty/sparse section-skipping downward heightmap scan
++            final int minY = this.chunk.getMinY();
++            final net.minecraft.world.level.chunk.LevelChunkSection[] secs = this.chunk.getSections();
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi sparseDesc = this.chunk.paper$getSparseDescriptor();
++            int y = localY - 1;
++            while (y >= minY) {
++                final int secIdx = this.chunk.getSectionIndex(y);
++                final int secMinY = Math.max(minY, (y >> 4) << 4);
++                final net.minecraft.world.level.chunk.LevelChunkSection sec =
++                    (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++                if (sec != null) {
++                    if (sec.hasOnlyAir()) {
++                        y = secMinY - 1;
++                        continue;
++                    }
++                    for (int sy = y; sy >= secMinY; sy--) {
++                        if (this.isOpaque.test(sec.getBlockState(localX, sy & 15, localZ))) {
++                            this.setHeight(localX, localZ, sy + 1);
++                            return true;
++                        }
++                    }
++                } else if (sparseDesc != null) {
++                    if (sparseDesc.isSectionEmpty(secIdx)) {
++                        y = secMinY - 1;
++                        continue;
++                    }
++                    final BlockState uniform = sparseDesc.getUniformState(secIdx);
++                    if (uniform != null) {
++                        if (this.isOpaque.test(uniform)) {
++                            this.setHeight(localX, localZ, y + 1);
++                            return true;
++                        }
++                        y = secMinY - 1;
++                        continue;
++                    }
++                    for (int sy = y; sy >= secMinY; sy--) {
++                        if (this.isOpaque.test(sparseDesc.getBlockStateByIndex(secIdx, ((sy & 15) << 8) | (localZ << 4) | localX))) {
++                            this.setHeight(localX, localZ, sy + 1);
++                            return true;
++                        }
++                    }
++                } else {
++                    for (int sy = y; sy >= secMinY; sy--) {
++                        if (this.isOpaque.test(this.chunk.getBlockState(localX, sy, localZ))) {
++                            this.setHeight(localX, localZ, sy + 1);
++                            return true;
++                        }
++                    }
+                 }
++                y = secMinY - 1;
+             }
++            // GoldLeaf end - zero-alloc empty/sparse section-skipping downward heightmap scan
+ 
+-            this.setHeight(localX, localZ, this.chunk.getMinY());
++            this.setHeight(localX, localZ, minY);
+             return true;
+         }
+ 
+@@ -148,6 +191,14 @@ public class Heightmap {
+         this.setHeight(x, z, height);
+     }
+ 
++    public int goldleaf$getFirstAvailableByIndex(final int index) {
++        return (int) this.heightmapRaw[index] + this.chunk.getMinY();
++    }
++
++    public void goldleaf$setHeightByIndex(final int index, final int height) {
++        this.heightmapRaw[index] = (char) (height - this.chunk.getMinY());
++    }
++
+     public void goldleaf$copyFrom(final Heightmap src) {
+         System.arraycopy(src.heightmapRaw, 0, this.heightmapRaw, 0, this.heightmapRaw.length);
+     }
+@@ -208,13 +259,13 @@ public class Heightmap {
+         OCEAN_FLOOR_WG(2, "OCEAN_FLOOR_WG", Heightmap.Usage.WORLDGEN, Heightmap.MATERIAL_MOTION_BLOCKING),
+         OCEAN_FLOOR(3, "OCEAN_FLOOR", Heightmap.Usage.LIVE_WORLD, Heightmap.MATERIAL_MOTION_BLOCKING),
+         MOTION_BLOCKING(
+-            4, "MOTION_BLOCKING", Heightmap.Usage.CLIENT, input -> input.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP) || !input.getFluidState().isEmpty()
++            4, "MOTION_BLOCKING", Heightmap.Usage.CLIENT, input -> (input.goldleaf$getHeightmapMask() & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0 // GoldLeaf - O(1) cached heightmap tag bitmask
+         ),
+         MOTION_BLOCKING_NO_LEAVES(
+             5,
+             "MOTION_BLOCKING_NO_LEAVES",
+             Heightmap.Usage.CLIENT,
+-            input -> input.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES) || !input.getFluidState().isEmpty()
++            input -> (input.goldleaf$getHeightmapMask() & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0 // GoldLeaf - O(1) cached heightmap tag bitmask
+         );
+ 
+         public static final Codec<Heightmap.Types> CODEC = StringRepresentable.fromEnum(Heightmap.Types::values);

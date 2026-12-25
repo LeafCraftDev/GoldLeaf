@@ -1,0 +1,2734 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:24:51 -0600
+Subject: [PATCH] GoldLeaf: hotspot access-pattern optimizations, O(1) orb
+ merge, and vehicle dormancy
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 5a751920d27690e3c139dc60b941438cb769a28a..cfc411be0dc6f1cd52e03aa9e09fe4ee741f0888 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -209,7 +209,7 @@ public final class NearbyPlayers {
+         }
+ 
+         public boolean goldleaf$isTrackedCacheValid(final int playerCount) {
+-            return this.goldleaf$cachedTrackedUpdate == this.updateCount
++            return this.goldleaf$cachedTrackedUpdate == this.goldleaf$viewDistanceUpdateCount
+                 && this.goldleaf$cachedTrackedSentEpoch == this.goldleaf$sentChunksEpoch
+                 && this.goldleaf$cachedTrackedPlayerCount == playerCount;
+         }
+@@ -225,7 +225,7 @@ public final class NearbyPlayers {
+         }
+ 
+         public void goldleaf$storeTrackedCache(final int playerCount, final boolean allTracked, final long[] bits) {
+-            this.goldleaf$cachedTrackedUpdate = this.updateCount;
++            this.goldleaf$cachedTrackedUpdate = this.goldleaf$viewDistanceUpdateCount;
+             this.goldleaf$cachedTrackedSentEpoch = this.goldleaf$sentChunksEpoch;
+             this.goldleaf$cachedTrackedPlayerCount = playerCount;
+             this.goldleaf$cachedAllTracked = allTracked;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 49064614d75cac3f0b7f2269c07a8534821a2cfe..c7fcdd688a979086f1c5dbbded66b10d4c8a9206 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -51,6 +51,9 @@ public final class ChunkEntitySlices {
+     private final EntityCollectionBySection hardCollidingEntities;
+     private final EntityCollectionBySection pushableEntities;
+     private final EntityCollectionBySection nonItemEntities;
++    private int goldleaf$itemCount;
++    private int goldleaf$customComponentItemCount;
++    private it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<net.minecraft.world.item.Item> goldleaf$itemTypes;
+     private final Reference2ObjectOpenHashMap<Class<? extends Entity>, EntityCollectionBySection> entitiesByClass;
+     private final Reference2ObjectOpenHashMap<EntityType<?>, EntityCollectionBySection> entitiesByType;
+     private final EntityList entities = new EntityList();
+@@ -276,8 +279,20 @@ public final class ChunkEntitySlices {
+         if (goldleaf$isPushableCandidate(entity)) {
+             this.pushableEntities.addEntity(entity, sectionIndex);
+         }
+-        if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity)) {
++        if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity)) {
+             this.nonItemEntities.addEntity(entity, sectionIndex);
++        } else {
++            this.goldleaf$itemCount++;
++            final net.minecraft.world.item.ItemStack st = itemEntity.getItem();
++            if (st != null && !st.isEmpty()) {
++                if (!st.getComponentsPatch().isEmpty()) {
++                    this.goldleaf$customComponentItemCount++;
++                }
++                if (this.goldleaf$itemTypes == null) {
++                    this.goldleaf$itemTypes = new it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<>(8);
++                }
++                this.goldleaf$itemTypes.addTo(st.getItem(), 1);
++            }
+         }
+ 
+         for (final Iterator<Reference2ObjectMap.Entry<Class<? extends Entity>, EntityCollectionBySection>> iterator =
+@@ -316,8 +331,30 @@ public final class ChunkEntitySlices {
+         if (goldleaf$isPushableCandidate(entity)) {
+             this.pushableEntities.removeEntity(entity, sectionIndex);
+         }
+-        if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity)) {
++        if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity)) {
+             this.nonItemEntities.removeEntity(entity, sectionIndex);
++        } else {
++            if (this.goldleaf$itemCount > 0) {
++                this.goldleaf$itemCount--;
++            }
++            final net.minecraft.world.item.ItemStack st = itemEntity.getItem();
++            if (st != null && !st.isEmpty()) {
++                if (!st.getComponentsPatch().isEmpty() && this.goldleaf$customComponentItemCount > 0) {
++                    this.goldleaf$customComponentItemCount--;
++                }
++                if (this.goldleaf$itemTypes != null) {
++                    final int prev = this.goldleaf$itemTypes.addTo(st.getItem(), -1);
++                    if (prev <= 1) {
++                        this.goldleaf$itemTypes.removeInt(st.getItem());
++                    }
++                }
++            }
++            if (this.goldleaf$itemCount == 0) {
++                this.goldleaf$customComponentItemCount = 0;
++                if (this.goldleaf$itemTypes != null) {
++                    this.goldleaf$itemTypes.clear();
++                }
++            }
+         }
+ 
+         for (final Iterator<Reference2ObjectMap.Entry<Class<? extends Entity>, EntityCollectionBySection>> iterator =
+@@ -342,17 +379,20 @@ public final class ChunkEntitySlices {
+     }
+ 
+     public void getHardCollidingEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
++        if (this.hardCollidingEntities.count == 0) {
++            return;
++        }
+         if (this.hardCollidingEntities.count > dev.leafcraft.goldleaf.compute.EntityCollisionGrid.DENSITY_THRESHOLD
+             && this.world instanceof ServerLevel serverLevel) {
+             final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
+             if (worldData != null && worldData.paper$extensions != null) {
+                 final dev.leafcraft.goldleaf.compute.EntityCollisionGrid grid =
+-                    dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_COLLISION_GRID.get(worldData);
++                    dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.HARD_COLLISION_GRID.get(worldData);
+                 if (grid != null) {
+                     grid.ensureTick(serverLevel.getGameTime());
+                     final long chunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
+                     if (grid.beginChunkIndex(chunkKey)) {
+-                        final BasicEntityList<Entity>[] bySec = this.pushableEntities.entitiesBySection;
++                        final BasicEntityList<Entity>[] bySec = this.hardCollidingEntities.entitiesBySection;
+                         for (int s = 0; s < bySec.length; ++s) {
+                             final BasicEntityList<Entity> secList = bySec[s];
+                             if (secList != null && !secList.isEmpty()) {
+@@ -360,10 +400,7 @@ public final class ChunkEntitySlices {
+                             }
+                         }
+                     }
+-                    final Predicate<? super Entity> hardPred = (predicate == null)
+-                        ? e -> ((ChunkSystemEntity) e).moonrise$isHardColliding()
+-                        : e -> ((ChunkSystemEntity) e).moonrise$isHardColliding() && predicate.test(e);
+-                    grid.queryChunk(this.chunkX, this.chunkZ, except, box, into, hardPred);
++                    grid.queryChunk(this.chunkX, this.chunkZ, except, box, into, predicate);
+                     return;
+                 }
+             }
+@@ -455,8 +492,64 @@ public final class ChunkEntitySlices {
+         return ret;
+     }
+ 
++    public boolean goldleaf$mayHaveVillagerWantedItem(final net.minecraft.world.entity.npc.villager.Villager villager) {
++        if (this.goldleaf$itemCount <= 0) {
++            return false;
++        }
++        if (this.goldleaf$customComponentItemCount > 0 || this.goldleaf$itemTypes == null) {
++            return true;
++        }
++        final java.util.Set<net.minecraft.world.item.Item> requested =
++            villager.getVillagerData().profession().value().requestedItems();
++        for (final net.minecraft.world.item.Item item : this.goldleaf$itemTypes.keySet()) {
++            if (requested.contains(item)) {
++                return true;
++            }
++            final net.minecraft.world.item.ItemStack def = item.getDefaultInstance();
++            if (def.is(net.minecraft.tags.ItemTags.VILLAGER_PICKS_UP)
++                || def.has(net.minecraft.core.component.DataComponents.VILLAGER_FOOD)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     public <T extends Entity> void getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                final Predicate<? super T> predicate) {
++        if (clazz == net.minecraft.world.entity.item.ItemEntity.class) {
++            if (this.goldleaf$itemCount == 0) {
++                return;
++            }
++            if (this.goldleaf$itemCount > 64
++                && (box.maxX - box.minX) <= 4.0D
++                && (box.maxZ - box.minZ) <= 4.0D
++                && this.world instanceof ServerLevel serverLevel) {
++                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
++                if (worldData != null && worldData.paper$extensions != null) {
++                    final dev.leafcraft.goldleaf.compute.EntityCollisionGrid itemGrid =
++                        dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ITEM_PICKUP_GRID.get(worldData);
++                    if (itemGrid != null) {
++                        itemGrid.ensureTick(serverLevel.getGameTime());
++                        final long chunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++                        if (itemGrid.beginChunkIndex(chunkKey)) {
++                            EntityCollectionBySection itemCol = this.entitiesByClass.get(net.minecraft.world.entity.item.ItemEntity.class);
++                            if (itemCol == null) {
++                                this.entitiesByClass.put(net.minecraft.world.entity.item.ItemEntity.class, itemCol = this.initClass(net.minecraft.world.entity.item.ItemEntity.class));
++                            }
++                            final BasicEntityList<Entity>[] bySec = itemCol.entitiesBySection;
++                            for (int s = 0; s < bySec.length; ++s) {
++                                final BasicEntityList<Entity> secList = bySec[s];
++                                if (secList != null && !secList.isEmpty()) {
++                                    itemGrid.indexSectionBatch(secList.storage, Math.min(secList.storage.length, secList.size()));
++                                }
++                            }
++                        }
++                        itemGrid.queryChunk(this.chunkX, this.chunkZ, except, box, (List) into, (Predicate) predicate);
++                        return;
++                    }
++                }
++            }
++        }
+         EntityCollectionBySection collection = this.entitiesByClass.get(clazz);
+         if (collection != null) {
+             collection.getEntities(except, box, (List)into, (Predicate)predicate);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 190e232ce192dd5b4fa7e8bf37515dba88ecab3a..e8567e4041b0fc5737cb23c5657f4904a3dafded 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -65,6 +65,9 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+ 
+     protected abstract void checkThread(final Entity entity, final String reason);
+ 
++    protected void ensureChunkAdmitted(final int chunkX, final int chunkZ) {
++    }
++
+     protected abstract ChunkEntitySlices createEntityChunk(final int chunkX, final int chunkZ, final boolean transientChunk);
+ 
+     protected abstract void onEmptySlices(final int chunkX, final int chunkZ);
+@@ -444,6 +447,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         ((ChunkSystemEntity)entity).moonrise$setSectionY(sectionY);
+         ((ChunkSystemEntity)entity).moonrise$setSectionZ(sectionZ);
+         final ChunkEntitySlices slices = this.getOrCreateChunk(sectionX, sectionZ);
++        this.ensureChunkAdmitted(sectionX, sectionZ);
+         if (!slices.addEntity(entity, sectionY)) {
+             LOGGER.warn("Entity " + entity + " added to world '" + WorldUtil.getWorldName(this.world) + "', but was already contained in entity chunk (" + sectionX + "," + sectionZ + ")");
+         }
+@@ -555,6 +559,9 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+ 
+         final ChunkEntitySlices old = this.getChunk(sectionX, sectionZ);
+         final ChunkEntitySlices slices = this.getOrCreateChunk(newSectionX, newSectionZ);
++        if (newSectionX != sectionX || newSectionZ != sectionZ) {
++            this.ensureChunkAdmitted(newSectionX, newSectionZ);
++        }
+ 
+         if (!old.removeEntity(entity, sectionY)) {
+             LOGGER.warn("Could not remove entity " + entity + " from its old chunk section (" + sectionX + "," + sectionY + "," + sectionZ + ") since it was not contained in the section");
+@@ -694,6 +701,46 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         }
+     }
+ 
++    public boolean goldleaf$anyChunkMayHaveVillagerItem(
++        final net.minecraft.world.entity.npc.villager.Villager villager,
++        final AABB box
++    ) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++                if (region == null) {
++                    continue;
++                }
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk != null
++                            && chunk.status.isOrAfter(FullChunkStatus.FULL)
++                            && chunk.goldleaf$mayHaveVillagerWantedItem(villager)) {
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
+     public void goldleaf$getNonItemEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
+index 4af2fe752e947e5e5597b646faf362a5888652b7..590918d863cc034b6443527ef52e78f5a60045ed 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
+@@ -54,6 +54,19 @@ public final class ServerEntityLookup extends EntityLookup {
+         TickThread.ensureTickThread(entity, reason);
+     }
+ 
++    @Override
++    protected void ensureChunkAdmitted(final int chunkX, final int chunkZ) {
++        if (!io.papermc.paper.spi.PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled()
++            && !io.papermc.paper.spi.PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled()) {
++            return;
++        }
++        final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder holder =
++            ((ChunkSystemServerLevel)this.serverWorld).moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++        if (holder != null && !holder.paper$isInRegioniser()) {
++            holder.paper$ensureInRegioniser();
++        }
++    }
++
+     @Override
+     protected ChunkEntitySlices createEntityChunk(final int chunkX, final int chunkZ, final boolean transientChunk) {
+         // loadInEntityChunk will call addChunk for us
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index faf532692deac0a023df5a270227d02dd0bf7adb..81f8f2209f1e11c079d123e04156cda0c3fcdb72 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -314,17 +314,18 @@ public final class RegionizedPlayerChunkLoader {
+         > currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+         final dev.leafcraft.goldleaf.scheduler.RegionChunkPacer pacer =
+             currentRegion != null ? currentRegion.getData().getRegionChunkPacer() : null;
++        if (pacer != null) {
++            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.DEFAULT.recordRegionEwmaMspt(
++                pacer.regionEwmaMsptMs(),
++                currTime
++            );
++        }
+         // GoldLeaf start - per-region dynamic simulation distance sample (goldleaf-ADR-038)
+         int dynamicSimCap = Integer.MAX_VALUE;
+         if (pacer != null && dev.leafcraft.goldleaf.config.GoldLeafConfig.get().threading.dynamicSimulationDistanceEnabled) {
+             final double heapUsedRatio =
+                 dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy();
+-            final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena arena =
+-                dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
+-            final long maxOffHeap = arena.effectiveMaxTotalOffHeapBytes();
+-            final double slabUsedRatio = (maxOffHeap > 0L && maxOffHeap < Long.MAX_VALUE)
+-                ? Math.max(0.0D, Math.min(1.0D, (double) arena.liveOffHeapBytes() / (double) maxOffHeap))
+-                : 0.0D;
++            final double slabUsedRatio = ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi.globalOccupancyRatio();
+             dynamicSimCap = pacer.sampleEffectiveSimulationDistance(this.getAPITickDistance(), heapUsedRatio, slabUsedRatio);
+             final long gameTime = this.world.getGameTime();
+             if ((gameTime & 31L) == 0L) {
+@@ -347,9 +348,9 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         final java.util.List<PlayerChunkLoaderData> activeLoaders = new java.util.ArrayList<>(localPlayers.size());
+-        final java.util.Map<Long, Integer> genDemands = new java.util.LinkedHashMap<>(localPlayers.size() * 2);
+-        final java.util.Map<Long, Integer> tickingDemands = new java.util.LinkedHashMap<>(localPlayers.size() * 2);
+-        final java.util.Map<Long, Double> weights = new java.util.LinkedHashMap<>(localPlayers.size() * 2);
++        java.util.Map<Long, Integer> genDemands = null;
++        java.util.Map<Long, Integer> tickingDemands = null;
++        java.util.Map<Long, Double> weights = null;
+         long sumBaseGenCaps = 0L;
+         int activeGenPlayers = 0;
+         int activeTickingPlayers = 0;
+@@ -365,8 +366,6 @@ public final class RegionizedPlayerChunkLoader {
+                 continue;
+             }
+             activeLoaders.add(loader);
+-            final double weight = loader.computeForwardLookaheadWeight();
+-            weights.put(loader.idBoxed, weight);
+ 
+             final int baseGenCap = (int) Math.max(
+                 0L,
+@@ -375,33 +374,62 @@ public final class RegionizedPlayerChunkLoader {
+                     Math.min((long) loader.genQueue.size() + loader.loadingQueue.size(), loader.getMaxChunkGenerates())
+                 )
+             );
+-            if (baseGenCap > 0) {
+-                genDemands.put(loader.idBoxed, baseGenCap);
+-                sumBaseGenCaps += baseGenCap;
+-                activeGenPlayers++;
+-            }
+-
+             final int tickingDemand = loader.tickingQueue.size() + loader.generatingQueue.size();
+-            if (tickingDemand > 0) {
+-                tickingDemands.put(loader.idBoxed, tickingDemand);
+-                activeTickingPlayers++;
++            if (baseGenCap > 0 || tickingDemand > 0) {
++                if (weights == null) {
++                    weights = new java.util.LinkedHashMap<>();
++                }
++                weights.put(loader.idBoxed, loader.computeForwardLookaheadWeight());
++                if (baseGenCap > 0) {
++                    if (genDemands == null) {
++                        genDemands = new java.util.LinkedHashMap<>();
++                    }
++                    genDemands.put(loader.idBoxed, baseGenCap);
++                    sumBaseGenCaps += baseGenCap;
++                    activeGenPlayers++;
++                }
++                if (tickingDemand > 0) {
++                    if (tickingDemands == null) {
++                        tickingDemands = new java.util.LinkedHashMap<>();
++                    }
++                    tickingDemands.put(loader.idBoxed, tickingDemand);
++                    activeTickingPlayers++;
++                }
+             }
+         }
+ 
+         final double aimdScale = pacer.aimdScale();
++        final double regionMsptMs = Math.max(
++            pacer.regionEwmaMsptMs(),
++            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.DEFAULT.currentPeakRegionEwmaMsptMs(currTime)
++        );
+         final dev.leafcraft.goldleaf.scheduler.RegionChunkPacer.Config pacerCfg = pacer.currentConfig();
+         final java.util.Map<Long, Integer> genAllocations;
+         if (activeGenPlayers > 0) {
+-            final int regionGenBudget = Math.max(
+-                activeGenPlayers,
+-                (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * aimdScale))
+-            );
+-            genAllocations = dev.leafcraft.goldleaf.scheduler.RegionChunkPacer.allocateIntegerBudgets(
+-                genDemands,
+-                weights,
+-                regionGenBudget,
+-                1
+-            );
++            final int regionGenBudget;
++            final int minGenPerPlayer;
++            if (regionMsptMs >= 42.0D) {
++                regionGenBudget = 0;
++                minGenPerPlayer = 0;
++            } else if (regionMsptMs >= 30.0D) {
++                final double msptScale = Math.max(0.02D, (42.0D - regionMsptMs) / 12.0D);
++                regionGenBudget = Math.max(1, (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * aimdScale * msptScale)));
++                minGenPerPlayer = 0;
++            } else {
++                regionGenBudget = Math.max(
++                    activeGenPlayers,
++                    (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * aimdScale))
++                );
++                minGenPerPlayer = 1;
++            }
++            genAllocations = regionGenBudget <= 0
++                ? java.util.Collections.emptyMap()
++                : dev.leafcraft.goldleaf.scheduler.RegionChunkPacer.allocateIntegerBudgets(
++                    genDemands,
++                    weights,
++                    regionGenBudget,
++                    minGenPerPlayer
++                );
+         } else {
+             genAllocations = null;
+         }
+@@ -1648,11 +1676,25 @@ public final class RegionizedPlayerChunkLoader {
+             final double dynamicDirZ = (dynamicSimShrunk || ghostViewEnabled) ? this.headingSnapshot.dirZ() : 0.0D;
+             final boolean dynamicMovingFast = (dynamicSimShrunk || ghostViewEnabled)
+                 && this.player.getDeltaMovement().horizontalDistanceSqr() >= 0.04D;
+-            final double ghostHeapRatio = ghostViewEnabled
++            final double ghostTenuredRatio = ghostViewEnabled
+                 ? dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy()
+                 : 0.0D;
++            final double ghostOffHeapRatio = ghostViewEnabled
++                ? ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi.globalOccupancyRatio()
++                : 0.0D;
++            final double ghostHeapRatio = Math.max(ghostTenuredRatio, ghostOffHeapRatio);
+             int ghostEvictionsThisTick = 0;
+-            final ChunkHolderManager chunkHolderManager = ghostViewEnabled
++            final dev.leafcraft.goldleaf.storage.GhostViewRingTracker.Config ghostCfg =
++                ghostViewEnabled ? this.goldleaf$ghostViewRingTracker.currentConfig() : null;
++            final boolean ghostCanEvict = ghostCfg != null && ghostCfg.enabled();
++            final int ghostEvictDist = ghostCanEvict ? (tickViewDistance + ghostCfg.evictMarginBeyondSim()) : Integer.MAX_VALUE;
++            final int ghostMaxEvictions = ghostCanEvict
++                ? dev.leafcraft.goldleaf.storage.GhostViewRingTracker.effectiveMaxEvictionsPerTick(ghostCfg, ghostHeapRatio)
++                : 0;
++            final boolean ghostHeapAtTrigger = ghostCanEvict
++                && Double.isFinite(ghostHeapRatio)
++                && ghostHeapRatio >= ghostCfg.triggerHeapRatio();
++            final ChunkHolderManager chunkHolderManager = ghostCanEvict
+                 ? ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 : null;
+             final boolean directVisualStreamEnabled = this.isDirectVisualStreamingAllowedForWorld();
+@@ -1770,41 +1812,50 @@ public final class RegionizedPlayerChunkLoader {
+                         }
+                         if (wantTick) {
+                             this.tickingQueue.enqueue(chunk);
+-                        } else if (ghostViewEnabled && sendChunk && sentChunk && chunkHolderManager != null) {
++                        } else if (ghostCanEvict
++                            && squareDistance > ghostEvictDist
++                            && ghostEvictionsThisTick < ghostMaxEvictions
++                            && sendChunk
++                            && sentChunk
++                            && chunkHolderManager != null) {
+                             final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+                             if (loadedChunk != null) {
+-                                final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
+                                 final boolean isFreshUntouchedOuterChunk = loadedChunk.goldleaf$isGeneratedFresh()
+                                     && !loadedChunk.goldleaf$isPostGenModified()
+                                     && !loadedChunk.persistentDataContainer.dirty();
+-                                if (this.goldleaf$ghostViewRingTracker.shouldEvictToGhost(
+-                                    dx,
+-                                    dz,
+-                                    tickViewDistance,
+-                                    ghostHeapRatio,
+-                                    hasOtherTickets,
+-                                    loadedChunk.isUnsaved(),
+-                                    isFreshUntouchedOuterChunk,
+-                                    ghostEvictionsThisTick
+-                                )) {
+-                                    final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
+-                                    if (holder != null && holder.vanillaChunkHolder != null) {
+-                                        final long digest = dev.leafcraft.goldleaf.storage.GhostViewRingTracker.computeSectionEpochDigest(loadedChunk);
+-                                        if (this.sentChunks.remove(chunk)) {
+-                                            this.goldleaf$notifyNearbySentChunksChanged(chunk); // GoldLeaf - invalidate chunk isChunkTracked cache
+-                                        }
+-                                        final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
+-                                        if (ch.moonrise$hasChunkBeenSent(this.player)) {
+-                                            ch.moonrise$removeReceivedChunk(this.player);
++                                final boolean eligibleForGhost = isFreshUntouchedOuterChunk
++                                    || (!loadedChunk.isUnsaved() && ghostHeapAtTrigger);
++                                if (eligibleForGhost) {
++                                    final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
++                                    if (this.goldleaf$ghostViewRingTracker.shouldEvictToGhost(
++                                        dx,
++                                        dz,
++                                        tickViewDistance,
++                                        ghostHeapRatio,
++                                        hasOtherTickets,
++                                        loadedChunk.isUnsaved(),
++                                        isFreshUntouchedOuterChunk,
++                                        ghostEvictionsThisTick
++                                    )) {
++                                        final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++                                        if (holder != null && holder.vanillaChunkHolder != null) {
++                                            final long digest = dev.leafcraft.goldleaf.storage.GhostViewRingTracker.computeSectionEpochDigest(loadedChunk);
++                                            if (this.sentChunks.remove(chunk)) {
++                                                this.goldleaf$notifyNearbySentChunksChanged(chunk); // GoldLeaf - invalidate chunk isChunkTracked cache
++                                            }
++                                            final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                                            if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                                ch.moonrise$removeReceivedChunk(this.player);
++                                            }
++                                            this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
++                                            this.pushDelayedTicketOp(
++                                                ChunkHolderManager.TicketOperation.removeOp(
++                                                    chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
++                                                )
++                                            );
++                                            this.goldleaf$ghostViewRingTracker.markGhosted(chunk, digest);
++                                            ghostEvictionsThisTick++;
+                                         }
+-                                        this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
+-                                        this.pushDelayedTicketOp(
+-                                            ChunkHolderManager.TicketOperation.removeOp(
+-                                                chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
+-                                            )
+-                                        );
+-                                        this.goldleaf$ghostViewRingTracker.markGhosted(chunk, digest);
+-                                        ghostEvictionsThisTick++;
+                                     }
+                                 }
+                             }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 3618116365db1cfd0712c6e8be6556d44d439cb7..16aec1ff8172565309164ac19a6be3966209b533 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -82,7 +82,7 @@ public final class ChunkHolderManager {
+ 
+     public static final TicketType UNLOAD_COOLDOWN = ChunkSystemTicketType.create("chunk_system:unload_cooldown", null, 5L * 20L);
+ 
+-    private static final long NO_TIMEOUT_MARKER = Long.MIN_VALUE;
++    public static final long NO_TIMEOUT_MARKER = Long.MIN_VALUE;
+     public final ReentrantAreaLock ticketLockArea;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<TicketSet> tickets = ConcurrentChainedLong2ReferenceHashTable.createWithCapacity(ConcurrentChainedLong2ReferenceHashTable.defaultCapacity(), 0.25f);
+@@ -1032,95 +1032,148 @@ public final class ChunkHolderManager {
+ 
+         for (final LongIterator iterator = region.getOwnedSectionsUnsynchronised(); iterator.hasNext();) { // Folia - region threading
+             final long sectionKey = iterator.nextLong();
++            removedList = this.expireTicketsInSection(sectionKey, sectionShift, false, removedList, scheduledTasks, changedFullStatus);
++        }
+ 
+-            if (!this.sectionToChunkToExpireCount.containsKey(sectionKey)) {
+-                // removed concurrently
+-                continue;
+-            }
++        this.processTicketUpdates();
++        if (io.papermc.paper.spi.PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled()) {
++            this.sweepCleanVisualChunksForDemotion();
++        }
++    }
+ 
+-            final int lowerChunkX = CoordinateUtils.getChunkX(sectionKey) << sectionShift;
+-            final int lowerChunkZ = CoordinateUtils.getChunkZ(sectionKey) << sectionShift;
++    private Ticket[] expireTicketsInSection(
++        final long sectionKey,
++        final int sectionShift,
++        final boolean requireUnowned,
++        Ticket[] removedList,
++        final List<ChunkProgressionTask> scheduledTasks,
++        final List<NewChunkHolder> changedFullStatus
++    ) {
++        if (!this.sectionToChunkToExpireCount.containsKey(sectionKey)) {
++            return removedList;
++        }
+ 
+-            final int ticketShift = ThreadedTicketLevelPropagator.SECTION_SHIFT;
+-            final int ticketMask = (1 << ticketShift) - 1;
+-            final ReentrantAreaLock.Node ticketLock = this.ticketLockArea.lock(
+-                ((lowerChunkX >> ticketShift) - 1) << ticketShift,
+-                ((lowerChunkZ >> ticketShift) - 1) << ticketShift,
+-                (((lowerChunkX >> ticketShift) + 1) << ticketShift) | ticketMask,
+-                (((lowerChunkZ >> ticketShift) + 1) << ticketShift) | ticketMask
+-            );
++        final int lowerChunkX = CoordinateUtils.getChunkX(sectionKey) << sectionShift;
++        final int lowerChunkZ = CoordinateUtils.getChunkZ(sectionKey) << sectionShift;
++        if (requireUnowned && this.world.regioniser.getRegionAtUnsynchronised(lowerChunkX, lowerChunkZ) != null) {
++            return removedList;
++        }
+ 
+-            try {
+-                final Long2IntOpenHashMap chunkToExpireCount = this.sectionToChunkToExpireCount.get(sectionKey);
+-                if (chunkToExpireCount == null) {
+-                    // lost to some race
+-                    continue;
+-                }
++        final int ticketShift = ThreadedTicketLevelPropagator.SECTION_SHIFT;
++        final int ticketMask = (1 << ticketShift) - 1;
++        final ReentrantAreaLock.Node ticketLock = this.ticketLockArea.lock(
++            ((lowerChunkX >> ticketShift) - 1) << ticketShift,
++            ((lowerChunkZ >> ticketShift) - 1) << ticketShift,
++            (((lowerChunkX >> ticketShift) + 1) << ticketShift) | ticketMask,
++            (((lowerChunkZ >> ticketShift) + 1) << ticketShift) | ticketMask
++        );
+ 
+-                for (final Iterator<Long2IntMap.Entry> iterator1 = chunkToExpireCount.long2IntEntrySet().fastIterator(); iterator1.hasNext();) {
+-                    final Long2IntMap.Entry entry = iterator1.next();
++        try {
++            if (requireUnowned && this.world.regioniser.getRegionAtUnsynchronised(lowerChunkX, lowerChunkZ) != null) {
++                return removedList;
++            }
++            final Long2IntOpenHashMap chunkToExpireCount = this.sectionToChunkToExpireCount.get(sectionKey);
++            if (chunkToExpireCount == null) {
++                return removedList;
++            }
+ 
+-                    final long chunkKey = entry.getLongKey();
+-                    final int expireCount = entry.getIntValue();
++            for (final Iterator<Long2IntMap.Entry> iterator1 = chunkToExpireCount.long2IntEntrySet().fastIterator(); iterator1.hasNext();) {
++                final Long2IntMap.Entry entry = iterator1.next();
+ 
+-                    final TicketSet tickets = this.tickets.get(chunkKey);
+-                    final int levelBefore = getTicketLevelAt(tickets);
++                final long chunkKey = entry.getLongKey();
++                final int expireCount = entry.getIntValue();
+ 
+-                    if (tickets.size() > removedList.length) {
+-                        removedList = new Ticket[tickets.size()];
+-                    }
+-                    final int removed = tickets.expireAndRemoveInto(removedList);
+-                    final int levelAfter = getTicketLevelAt(tickets);
++                final TicketSet tickets = this.tickets.get(chunkKey);
++                if (tickets == null) {
++                    iterator1.remove();
++                    continue;
++                }
++                if (tickets.goldleaf$tryFastSkipTick()) {
++                    continue;
++                }
++                final int levelBefore = getTicketLevelAt(tickets);
+ 
+-                    if (tickets.isEmpty()) {
+-                        this.tickets.remove(chunkKey);
+-                    }
+-                    if (levelBefore != levelAfter) {
+-                        this.updateTicketLevel(chunkKey, levelAfter);
+-                    }
++                if (tickets.size() > removedList.length) {
++                    removedList = new Ticket[tickets.size()];
++                }
++                final int removed = tickets.expireAndRemoveInto(removedList);
++                final int levelAfter = getTicketLevelAt(tickets);
+ 
+-                    final int newExpireCount = expireCount - removed;
++                if (tickets.isEmpty()) {
++                    this.tickets.remove(chunkKey);
++                }
++                if (levelBefore != levelAfter) {
++                    this.updateTicketLevel(chunkKey, levelAfter);
++                }
+ 
+-                    if (newExpireCount == expireCount) {
+-                        continue;
+-                    }
++                final int newExpireCount = expireCount - removed;
+ 
+-                    if (newExpireCount != 0) {
+-                        entry.setValue(newExpireCount);
+-                    } else {
+-                        iterator1.remove();
+-                    }
++                if (newExpireCount == expireCount) {
++                    continue;
++                }
+ 
+-                    for (int i = 0; i < removed; ++i) {
+-                        this.removeTicketCounter(removedList[i].getType(), chunkKey);
+-                    }
++                if (newExpireCount > 0) {
++                    entry.setValue(newExpireCount);
++                } else {
++                    iterator1.remove();
+                 }
+ 
+-                if (chunkToExpireCount.isEmpty()) {
+-                    this.sectionToChunkToExpireCount.remove(sectionKey);
++                for (int i = 0; i < removed; ++i) {
++                    this.removeTicketCounter(removedList[i].getType(), chunkKey);
+                 }
++            }
+ 
+-                // In order to prevent a race condition where an off-thread invokes processTicketUpdates(), we need to process ticket updates here
+-                // so that we catch any additions to the changed full status list. If an off-thread were to process tickets here, it would not be guaranteed
+-                // that it would be added to the full changed status set by the end of the call - possibly allowing ticket level decreases to be processed
+-                // outside of this call, which is not an intended or expected of this chunk system.
+-                this.processTicketUpdatesNoLock(lowerChunkX >> ThreadedTicketLevelPropagator.SECTION_SHIFT, lowerChunkZ >> ThreadedTicketLevelPropagator.SECTION_SHIFT, scheduledTasks, changedFullStatus);
+-            } finally {
+-                this.ticketLockArea.unlock(ticketLock);
++            if (chunkToExpireCount.isEmpty()) {
++                this.sectionToChunkToExpireCount.remove(sectionKey);
+             }
+ 
+-            this.addChangedStatuses(changedFullStatus);
+-            changedFullStatus.clear(); // clear for next loop iteration
++            this.processTicketUpdatesNoLock(
++                lowerChunkX >> ThreadedTicketLevelPropagator.SECTION_SHIFT,
++                lowerChunkZ >> ThreadedTicketLevelPropagator.SECTION_SHIFT,
++                scheduledTasks,
++                changedFullStatus
++            );
++        } finally {
++            this.ticketLockArea.unlock(ticketLock);
++        }
+ 
+-            for (int i = 0, len = scheduledTasks.size(); i < len; ++i) {
+-                scheduledTasks.get(i).schedule();
+-            }
+-            scheduledTasks.clear(); // clear for next loop iteration
++        this.addChangedStatuses(changedFullStatus);
++        changedFullStatus.clear();
++
++        for (int i = 0, len = scheduledTasks.size(); i < len; ++i) {
++            scheduledTasks.get(i).schedule();
+         }
++        scheduledTasks.clear();
++        return removedList;
++    }
+ 
+-        this.processTicketUpdates();
+-        if (io.papermc.paper.spi.PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled()) {
+-            this.sweepCleanVisualChunksForDemotion();
++    private void expireUnownedSectionTickets() {
++        if (!io.papermc.paper.spi.PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled()
++            && !io.papermc.paper.spi.PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled()) {
++            return;
++        }
++        final int sectionShift = ((ChunkSystemServerLevel) this.world).moonrise$getRegionChunkShift();
++        List<ChunkProgressionTask> scheduledTasks = null;
++        List<NewChunkHolder> changedFullStatus = null;
++        Ticket[] removedList = null;
++        int processed = 0;
++        for (final Iterator<ConcurrentChainedLong2ReferenceHashTable.TableEntry<Long2IntOpenHashMap>> it =
++                 this.sectionToChunkToExpireCount.entryIterator(); it.hasNext(); ) {
++            final long sectionKey = it.next().getKey();
++            final int lowerChunkX = CoordinateUtils.getChunkX(sectionKey) << sectionShift;
++            final int lowerChunkZ = CoordinateUtils.getChunkZ(sectionKey) << sectionShift;
++            if (this.world.regioniser.getRegionAtUnsynchronised(lowerChunkX, lowerChunkZ) != null) {
++                continue;
++            }
++            if (scheduledTasks == null) {
++                scheduledTasks = new ArrayList<>();
++                changedFullStatus = new ArrayList<>();
++                removedList = new Ticket[4];
++            }
++            removedList = this.expireTicketsInSection(sectionKey, sectionShift, true, removedList, scheduledTasks, changedFullStatus);
++            if (++processed >= 256) {
++                break;
++            }
+         }
+     }
+ 
+@@ -1195,7 +1248,8 @@ public final class ChunkHolderManager {
+                     final NewChunkHolder holder = this.chunkHolders.get(CoordinateUtils.getChunkKey(baseX | dx, baseZ | dz));
+                     if (holder != null
+                         && holder.paper$isInRegioniser()
+-                        && holder.getCurrentTicketLevel() > FULL_LOADED_TICKET_LEVEL) {
++                        && holder.getCurrentTicketLevel() > FULL_LOADED_TICKET_LEVEL
++                        && holder.getCurrentTicketLevel() <= MAX_TICKET_LEVEL) {
+                         holder.paper$tryDemoteInaccessibleStub();
+                     }
+                 }
+@@ -1598,11 +1652,12 @@ public final class ChunkHolderManager {
+         this.chunkHolders.remove(CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ));
+     }
+ 
+-    // Paper start - drain unowned level 34..44 pure-stub unload sections from Global Region tick (goldleaf-ADR-039, S-002)
++    // Paper start - drain unowned level 34..44 pure-stub unload sections & expire unowned tickets from Global Region tick (goldleaf-ADR-039, goldleaf-ADR-046, S-002)
+     public int processUnownedStubUnloads() {
+         if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
+             return 0;
+         }
++        this.expireUnownedSectionTickets();
+         final List<ChunkUnloadQueue.SectionToUnload> unownedSections =
+             this.unloadQueue.retrieveUnownedSections(this.world.regioniser);
+         if (unownedSections.isEmpty()) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index d4a3116975717f660a76653e9998c6a6603f4a07..c61c669ab10dad00a433cda48b1bd4921761e78e 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -209,7 +209,8 @@ public final class NewChunkHolder {
+         }
+         if (this.currentFullChunkStatus != FullChunkStatus.INACCESSIBLE
+             || this.pendingFullChunkStatus != FullChunkStatus.INACCESSIBLE
+-            || this.currentTicketLevel <= ChunkHolderManager.FULL_LOADED_TICKET_LEVEL) {
++            || this.currentTicketLevel <= ChunkHolderManager.FULL_LOADED_TICKET_LEVEL
++            || this.currentTicketLevel > ChunkHolderManager.MAX_TICKET_LEVEL) {
+             return false;
+         }
+         if (!TickThread.isTickThreadFor(this.world, this.chunkX, this.chunkZ)) {
+@@ -239,6 +240,7 @@ public final class NewChunkHolder {
+                 || this.currentFullChunkStatus != FullChunkStatus.INACCESSIBLE
+                 || this.pendingFullChunkStatus != FullChunkStatus.INACCESSIBLE
+                 || this.currentTicketLevel <= ChunkHolderManager.FULL_LOADED_TICKET_LEVEL
++                || this.currentTicketLevel > ChunkHolderManager.MAX_TICKET_LEVEL
+                 || this.scheduler.chunkHolderManager.shouldAdmitToRegionizer(this.chunkX, this.chunkZ, this.currentTicketLevel)) {
+                 return false;
+             }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+index d8db8894324276eb3ec58b4883c5635b44c57847..fb85237395ed0c9da342d86ca38a4b9ea576a321 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+@@ -15,6 +15,9 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+     private Ticket[] tickets;
+     private int size;
++    // GoldLeaf start - O(1) non-expiring TicketSet skip with exact deferred removeDelay catch-up
++    private long goldleaf$minRemoveDelay = Long.MAX_VALUE;
++    private long goldleaf$deferredTicks = 0L;
+ 
+     public TicketSet(final int initialCapacity) {
+         this.tickets = new Ticket[initialCapacity];
+@@ -23,8 +26,57 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     private TicketSet(final Ticket[] tickets, final int size) {
+         this.tickets = tickets;
+         this.size = size;
++        this.goldleaf$recomputeMinDelay();
+     }
+ 
++    private void goldleaf$recomputeMinDelay() {
++        long min = Long.MAX_VALUE;
++        final Ticket[] arr = this.tickets;
++        for (int i = 0, len = this.size; i < len; ++i) {
++            final long d = ((ChunkSystemTicket<?>)(Object)arr[i]).moonrise$getRemoveDelay();
++            if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d < min) {
++                min = d;
++            }
++        }
++        this.goldleaf$minRemoveDelay = min;
++    }
++
++    public void goldleaf$flushDeferredTicks() {
++        final long deferred = this.goldleaf$deferredTicks;
++        if (deferred == 0L) {
++            return;
++        }
++        this.goldleaf$deferredTicks = 0L;
++        long min = Long.MAX_VALUE;
++        final Ticket[] arr = this.tickets;
++        for (int i = 0, len = this.size; i < len; ++i) {
++            final ChunkSystemTicket<?> ct = (ChunkSystemTicket<?>)(Object)arr[i];
++            final long d = ct.moonrise$getRemoveDelay();
++            if (d != ChunkHolderManager.NO_TIMEOUT_MARKER) {
++                final long updated = d - deferred;
++                ct.moonrise$setRemoveDelay(updated);
++                if (updated < min) {
++                    min = updated;
++                }
++            }
++        }
++        this.goldleaf$minRemoveDelay = min;
++    }
++
++    public boolean goldleaf$tryFastSkipTick() {
++        final long min = this.goldleaf$minRemoveDelay;
++        if (min == Long.MAX_VALUE) {
++            return true;
++        }
++        if (min > 1L) {
++            this.goldleaf$minRemoveDelay = min - 1L;
++            this.goldleaf$deferredTicks++;
++            return true;
++        }
++        return false;
++    }
++    // GoldLeaf end - O(1) non-expiring TicketSet skip
++
+     // returns ~<insertion index> when not found, which is always < 0
+     private static int binarySearch(final Ticket[] tickets, int start, int end, final Ticket key) {
+         Objects.checkFromToIndex(start, end, tickets.length);
+@@ -74,6 +126,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     }
+ 
+     private void addAt(final int index, final Ticket ticket) {
++        this.goldleaf$flushDeferredTicks();
+         this.checkCapacity(this.size + 1);
+ 
+         if (index != this.size) {
+@@ -83,30 +136,48 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+         ++this.size;
+         this.tickets[index] = ticket;
++        final long d = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
++        if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d < this.goldleaf$minRemoveDelay) {
++            this.goldleaf$minRemoveDelay = d;
++        }
+     }
+ 
+     private void removeAt(final int index) {
++        this.goldleaf$flushDeferredTicks();
++        final Ticket removed = this.tickets[index];
+         if (index != --this.size) {
+             System.arraycopy(this.tickets, index + 1, this.tickets, index, this.size - index);
+         }
+ 
+         this.tickets[this.size] = null;
++        if (this.size == 0) {
++            this.goldleaf$minRemoveDelay = Long.MAX_VALUE;
++        } else {
++            final long d = ((ChunkSystemTicket<?>)(Object)removed).moonrise$getRemoveDelay();
++            if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d <= this.goldleaf$minRemoveDelay) {
++                this.goldleaf$recomputeMinDelay();
++            }
++        }
+     }
+ 
+     public TicketSet copy() {
++        this.goldleaf$flushDeferredTicks();
+         final int size = this.size;
+         return new TicketSet(Arrays.copyOf(this.tickets, size), size);
+     }
+ 
+     public Ticket[] copyBackingArray() {
++        this.goldleaf$flushDeferredTicks();
+         return this.tickets.clone();
+     }
+ 
+     public Ticket replace(final Ticket object) {
++        this.goldleaf$flushDeferredTicks();
+         final int index = binarySearch(this.tickets, 0, this.size, object);
+         if (index >= 0) {
+             final Ticket old = this.tickets[index];
+             this.tickets[index] = object;
++            this.goldleaf$recomputeMinDelay();
+             return old;
+         }
+ 
+@@ -173,6 +244,11 @@ public final class TicketSet extends AbstractSet<Ticket> {
+     public int expireAndRemoveInto(final Ticket[] array) {
+         Objects.checkFromIndexSize(0, this.size, array.length);
+ 
++        if (this.goldleaf$tryFastSkipTick()) {
++            return 0;
++        }
++        this.goldleaf$flushDeferredTicks();
++
+         int removed = 0;
+         int i = 0;
+         final int len = this.size;
+@@ -180,6 +256,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+         for (;;) {
+             if (i >= len) {
++                this.goldleaf$recomputeMinDelay();
+                 return removed;
+             }
+ 
+@@ -207,11 +284,13 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         // cleanup end
+         Arrays.fill(tickets, lastIndex, len, null);
+         this.size = lastIndex;
++        this.goldleaf$recomputeMinDelay();
+         return removed;
+     }
+ 
+     @Override
+     public Iterator<Ticket> iterator() {
++        this.goldleaf$flushDeferredTicks();
+         return new Itr();
+     }
+ 
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 211bb7d1ff59972d7faee1942223977ddb67faed..b5eafc5ea2a51d3e1d10acc41c90c66ebfcd2a5f 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -89,6 +89,7 @@ public final class RegionizedWorldData {
+             }
+             for (final Entity entity : from.allEntities) {
+                 into.allEntities.add(entity);
++                entity.goldleaf$owningWorldData = into;
+                 entity.updateTicks(fromTickOffset, fromRedstoneTimeOffset);
+                 entity.getBukkitEntity().taskScheduler.registerTo(into.entitySchedulerTickList);
+             }
+@@ -166,6 +167,42 @@ public final class RegionizedWorldData {
+             // Paper end - RegionLocal dense-slot extension table merge
+         }
+ 
++        private static @Nullable RegionizedWorldData resolveSplitTarget(
++            final Entity entity,
++            final int chunkToRegionShift,
++            final Long2ReferenceOpenHashMap<RegionizedWorldData> regionToData,
++            final ReferenceOpenHashSet<RegionizedWorldData> dataSet,
++            final String collectionName
++        ) {
++            final ChunkPos pos = entity.chunkPosition();
++            RegionizedWorldData into = regionToData.get(
++                CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift)
++            );
++            if (into != null) {
++                return into;
++            }
++            final int secX = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) entity).moonrise$getSectionX();
++            final int secZ = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) entity).moonrise$getSectionZ();
++            if (secX != Integer.MIN_VALUE && secZ != Integer.MIN_VALUE) {
++                into = regionToData.get(
++                    CoordinateUtils.getChunkKey(secX >> chunkToRegionShift, secZ >> chunkToRegionShift)
++                );
++                if (into != null) {
++                    LOGGER.warn(
++                        "RegionizedWorldData#split fell back to EntityLookup section ({}, {}) for {} in {} (chunkPosition={} outside split region)",
++                        secX, secZ, entity, collectionName, pos
++                    );
++                    return into;
++                }
++            }
++            final RegionizedWorldData fallback = dataSet.isEmpty() ? null : dataSet.iterator().next();
++            LOGGER.error(
++                "RegionizedWorldData#split could not locate target region for {} in {} (chunkPosition={}, entitySection=({}, {})); assigning to fallback region",
++                entity, collectionName, pos, secX, secZ
++            );
++            return fallback;
++        }
++
+         @Override
+         public void split(final RegionizedWorldData from, final int chunkToRegionShift,
+                           final Long2ReferenceOpenHashMap<RegionizedWorldData> regionToData,
+@@ -173,28 +210,36 @@ public final class RegionizedWorldData {
+             // connections
+             for (final Connection conn : from.connections) {
+                 final ServerPlayer player = conn.getPlayer();
+-                final ChunkPos pos = player.chunkPosition();
+-                // Note: It is impossible for an entity in the world to _not_ be in an entity chunk, which means
+-                // the chunk holder must _exist_, and so the region section exists.
+-                regionToData.get(CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift))
+-                    .connections.add(conn);
++                if (player == null) {
++                    final RegionizedWorldData fallback = dataSet.isEmpty() ? null : dataSet.iterator().next();
++                    LOGGER.error("RegionizedWorldData#split encountered connection without player; assigning to fallback region");
++                    if (fallback != null) {
++                        fallback.connections.add(conn);
++                    }
++                    continue;
++                }
++                final RegionizedWorldData into = resolveSplitTarget(player, chunkToRegionShift, regionToData, dataSet, "connections");
++                if (into != null) {
++                    into.connections.add(conn);
++                }
+             }
+             // entities
+             for (final ServerPlayer player : from.localPlayers) {
+-                final ChunkPos pos = player.chunkPosition();
+-                // Note: It is impossible for an entity in the world to _not_ be in an entity chunk, which means
+-                // the chunk holder must _exist_, and so the region section exists.
+-                final RegionizedWorldData into = regionToData.get(CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift));
++                final RegionizedWorldData into = resolveSplitTarget(player, chunkToRegionShift, regionToData, dataSet, "localPlayers");
++                if (into == null) {
++                    continue;
++                }
+                 into.localPlayers.add(player);
+                 player.getBukkitEntity().updateRegion(into);
+                 into.nearbyPlayers.addPlayer(player);
+             }
+             for (final Entity entity : from.allEntities) {
+-                final ChunkPos pos = entity.chunkPosition();
+-                // Note: It is impossible for an entity in the world to _not_ be in an entity chunk, which means
+-                // the chunk holder must _exist_, and so the region section exists.
+-                final RegionizedWorldData into = regionToData.get(CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift));
++                final RegionizedWorldData into = resolveSplitTarget(entity, chunkToRegionShift, regionToData, dataSet, "allEntities");
++                if (into == null) {
++                    continue;
++                }
+                 into.allEntities.add(entity);
++                entity.goldleaf$owningWorldData = into;
+                 // Note: entityTickList is a subset of allEntities
+                 if (from.entityTickList.contains(entity)) {
+                     if (into.entityTickList.add(entity) && entity instanceof ItemEntity) {
+@@ -630,18 +675,123 @@ public final class RegionizedWorldData {
+         return this.nearbyPlayers;
+     }
+ 
++    private static final int MAX_OFF_REGION_CONNECTION_HOPS = 8;
++
+     private static void cleanUpConnection(final Connection conn) {
+         // note: ALL connections HERE have a player
+         final ServerPlayer player = conn.getPlayer();
++        if (player == null || player.connection == null) {
++            return;
++        }
+         // now that the connection is removed, we can allow this region to die
+-        player.level().moonrise$getChunkTaskScheduler().chunkHolderManager.removeTicketAtLevel(
+-            ServerGamePacketListenerImpl.DISCONNECT_TICKET, player.connection.disconnectPos,
+-            ChunkHolderManager.MAX_TICKET_LEVEL,
+-            player.connection.disconnectTicketId
+-        );
++        if (player.connection.disconnectPos != null) {
++            player.level().moonrise$getChunkTaskScheduler().chunkHolderManager.removeTicketAtLevel(
++                ServerGamePacketListenerImpl.DISCONNECT_TICKET, player.connection.disconnectPos,
++                ChunkHolderManager.MAX_TICKET_LEVEL,
++                player.connection.disconnectTicketId
++            );
++        }
+         player.connection.resumeFlushing();
+     }
+ 
++    private void rescheduleOffRegionConnection(
++        final Connection conn,
++        final ServerPlayer player,
++        final int targetChunkX,
++        final int targetChunkZ,
++        final boolean disconnected,
++        final int hopCount
++    ) {
++        final ServerLevel level = player.level();
++        LOGGER.warn(
++            "Rescheduling off-region {} for player '{}' to owning chunk ({}, {}) (hop={})",
++            disconnected ? "disconnect" : "connection",
++            player.getPlainTextName(),
++            targetChunkX,
++            targetChunkZ,
++            hopCount
++        );
++        if (this.hasLoadedEntity(player)) {
++            this.removeLoadedEntity(player);
++        }
++        if (this.entityTickList.contains(player)) {
++            this.removeEntityTickingEntity(player);
++        }
++        this.trackerEntities.remove(player);
++        this.nearbyPlayers.removePlayer(player);
++        if (this.hasEntity(player)) {
++            this.removeEntity(player);
++        }
++        this.connections.remove(conn);
++        RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++            level,
++            targetChunkX,
++            targetChunkZ,
++            () -> completeRescheduledConnection(level, conn, player, disconnected, hopCount)
++        );
++    }
++
++    private static void completeRescheduledConnection(
++        final ServerLevel level,
++        final Connection conn,
++        final ServerPlayer player,
++        final boolean disconnected,
++        final int hopCount
++    ) {
++        final RegionizedWorldData targetData = level.getCurrentWorldData();
++        if (targetData == null) {
++            LOGGER.error(
++                "Unable to complete rescheduled {} for player '{}': current region world data is null",
++                disconnected ? "disconnect" : "connection",
++                player.getPlainTextName()
++            );
++            return;
++        }
++        if (!player.isRemoved()) {
++            final int curSecX = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) player).moonrise$getSectionX();
++            final int curSecZ = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) player).moonrise$getSectionZ();
++            if (curSecX != Integer.MIN_VALUE && curSecZ != Integer.MIN_VALUE && !TickThread.isTickThreadFor(level, curSecX, curSecZ)) {
++                if (hopCount >= MAX_OFF_REGION_CONNECTION_HOPS) {
++                    LOGGER.error(
++                        "Aborting off-region {} rescheduling for player '{}' after {} hops at ({}, {})",
++                        disconnected ? "disconnect" : "connection",
++                        player.getPlainTextName(),
++                        hopCount,
++                        curSecX,
++                        curSecZ
++                    );
++                    return;
++                }
++                RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                    level,
++                    curSecX,
++                    curSecZ,
++                    () -> completeRescheduledConnection(level, conn, player, disconnected || !conn.isConnected(), hopCount + 1)
++                );
++                return;
++            }
++        }
++        if (disconnected || !conn.isConnected()) {
++            if (!targetData.hasConnection(conn) && player.connection != null) {
++                targetData.addConnection(player);
++            }
++            conn.handleDisconnection();
++            RegionizedServer.getInstance().removeConnection(conn);
++            targetData.connections.remove(conn);
++            cleanUpConnection(conn);
++        } else {
++            if (!player.isRemoved() && !targetData.hasEntity(player)) {
++                targetData.addEntity(player);
++                targetData.nearbyPlayers.addPlayer(player);
++                targetData.addLoadedEntity(player);
++                targetData.addEntityTickingEntity(player);
++            }
++            if (!targetData.hasConnection(conn) && player.connection != null) {
++                targetData.addConnection(player);
++            }
++        }
++    }
++
+     public boolean hasConnection(final Connection conn) {
+         return this.connections.contains(conn);
+     }
+@@ -665,6 +815,19 @@ public final class RegionizedWorldData {
+         final List<Connection> connections = new ArrayList<>(Arrays.asList(Arrays.copyOf(this.connections.getRawDataUnchecked(), this.connections.size())));
+         Collections.shuffle(connections);
+         for (final Connection conn : connections) {
++            if (!this.connections.contains(conn)) {
++                // removed by an earlier connection tick or cross-region transfer
++                continue;
++            }
++            final ServerPlayer player = conn.getPlayer();
++            if (player != null && !player.isRemoved()) {
++                final int secX = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) player).moonrise$getSectionX();
++                final int secZ = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) player).moonrise$getSectionZ();
++                if (secX != Integer.MIN_VALUE && secZ != Integer.MIN_VALUE && !TickThread.isTickThreadFor(player.level(), secX, secZ)) {
++                    this.rescheduleOffRegionConnection(conn, player, secX, secZ, !conn.isConnected(), 0);
++                    continue;
++                }
++            }
+             if (!conn.isConnected()) {
+                 conn.handleDisconnection();
+                 // global tick thread will not remove connections not owned by it, so we need to
+@@ -673,10 +836,6 @@ public final class RegionizedWorldData {
+                 cleanUpConnection(conn);
+                 continue;
+             }
+-            if (!this.connections.contains(conn)) {
+-                // removed by connection tick?
+-                continue;
+-            }
+ 
+             try {
+                 conn.tick();
+@@ -817,6 +976,7 @@ public final class RegionizedWorldData {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+         }
+         if (this.allEntities.add(entity)) {
++            entity.goldleaf$owningWorldData = this;
+             if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+                 this.localPlayers.add(player);
+                 player.getBukkitEntity().updateRegion(this);
+@@ -826,7 +986,7 @@ public final class RegionizedWorldData {
+     }
+ 
+     public boolean hasEntity(final Entity entity) {
+-        return this.allEntities.contains(entity);
++        return entity != null && entity.goldleaf$owningWorldData == this;
+     }
+ 
+     public void removeEntity(final Entity entity) {
+@@ -834,6 +994,9 @@ public final class RegionizedWorldData {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+         }
+         if (this.allEntities.remove(entity)) {
++            if (entity.goldleaf$owningWorldData == this) {
++                entity.goldleaf$owningWorldData = null;
++            }
+             io.papermc.paper.spi.EntitySleepSpi.onEntityRemoved(this, entity); // GoldLeaf - ADR-049 S-002/DSN-1 unlink dormant entity
+             if (entity instanceof ServerPlayer player) {
+                 this.localPlayers.remove(player);
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 6d565fab88d035b54f93bdd70a004e335fa7d631..2e03ae73a96417f1a9f25d757137ebbbbc77d05a 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -127,9 +127,28 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     public boolean isPending = true;
+     public boolean queueImmunity;
+     // Paper end - Optimize network
+-    // GoldLeaf start - direct broadcast state slot (zero channel.attr lookup)
++    // GoldLeaf start - direct broadcast state slot and pipeline mutation epoch (zero channel.attr / pipeline.names() churn)
++    private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<Connection> GOLDLEAF_PIPELINE_EPOCH_UPDATER =
++        java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(Connection.class, "goldleaf$pipelineMutationEpoch");
+     public @Nullable Object goldleaf$broadcastState;
+-    // GoldLeaf end - direct broadcast state slot (zero channel.attr lookup)
++    public volatile int goldleaf$pipelineMutationEpoch;
++
++    public final void goldleaf$bumpPipelineMutationEpoch() {
++        GOLDLEAF_PIPELINE_EPOCH_UPDATER.incrementAndGet(this);
++    }
++
++    @Override
++    public void handlerAdded(final ChannelHandlerContext ctx) throws Exception {
++        super.handlerAdded(ctx);
++        this.goldleaf$bumpPipelineMutationEpoch();
++    }
++
++    @Override
++    public void handlerRemoved(final ChannelHandlerContext ctx) throws Exception {
++        super.handlerRemoved(ctx);
++        this.goldleaf$bumpPipelineMutationEpoch();
++    }
++    // GoldLeaf end - direct broadcast state slot and pipeline mutation epoch
+ 
+     public Connection(final PacketFlow receiving) {
+         this.receiving = receiving;
+@@ -176,6 +195,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         this.channel = ctx.channel();
+         this.address = this.channel.remoteAddress();
+         this.preparing = false; // Spigot
++        this.goldleaf$bumpPipelineMutationEpoch(); // GoldLeaf - invalidate cached broadcast pipeline state
+         if (this.delayedDisconnect != null) {
+             this.disconnect(this.delayedDisconnect);
+         }
+@@ -184,6 +204,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+     @Override
+     public void channelInactive(final ChannelHandlerContext ctx) {
++        this.goldleaf$bumpPipelineMutationEpoch(); // GoldLeaf - invalidate cached broadcast pipeline state
+         this.disconnect(Component.translatable("disconnect.endOfStream"));
+     }
+ 
+@@ -1029,6 +1050,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 this.encrypted = true;
+                 this.channel.pipeline().addBefore(HandlerNames.SPLITTER, HandlerNames.DECRYPT, new CipherDecoder(decryptionCipher));
+                 this.channel.pipeline().addBefore(HandlerNames.PREPENDER, HandlerNames.ENCRYPT, new CipherEncoder(encryptionCipher));
++                this.goldleaf$bumpPipelineMutationEpoch(); // GoldLeaf - invalidate cached broadcast pipeline state
+             } catch (final java.security.GeneralSecurityException e) {
+                 throw new net.minecraft.util.CryptException(e);
+             }
+@@ -1091,6 +1113,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             }
+             this.channel.pipeline().fireUserEventTriggered(io.papermc.paper.network.ConnectionEvent.COMPRESSION_DISABLED); // Paper - Add Channel initialization listeners
+         }
++        this.goldleaf$bumpPipelineMutationEpoch(); // GoldLeaf - invalidate cached broadcast pipeline state
+     }
+ 
+     public void handleDisconnection() {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 02cd40a9bb931886b881c364e3528375f34f2959..f5f5ae7670a407cb4976e26011239c58f75ad2c7 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1041,6 +1041,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 // Folia end - region threading
+                 trackedEntity.removePlayer(player);
+             }
++            player.goldleaf$releaseTrackerDenseSlot(); // GoldLeaf - recycle dense seenBy bitset slot after full untrack (S-002)
+             // Folia end - region threading
+         }
+ 
+@@ -1150,6 +1151,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         final dev.leafcraft.goldleaf.network.BroadcastLodController lodCtrl =
+             dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.BROADCAST_LOD_CONTROLLER.get(worldData);
+         io.papermc.paper.spi.PaperNetworkSpi.beginTrackerTickBroadcastBatch(); // GoldLeaf - tick-coalesced broadcast flush
++        dev.leafcraft.goldleaf.network.SharedBroadcastPacketEncoder.refreshLocalPlayersForBatch(worldData.getLocalPlayers());
++        viewerCache.prepareTickPlayerTable(worldData.getLocalPlayers(), worldData); // GoldLeaf - O(P) per-tick player metadata table (ADR-051)
+         if (lodCtrl != null) {
+             double sampledMspt = 0.0D;
+             if ((trackerTickId % 20L) == 0L) {
+@@ -1451,6 +1454,82 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         private ca.spottedleaf.moonrise.common.misc.NearbyPlayers.@Nullable TrackedChunk goldleaf$verifiedChunk;
+         private long goldleaf$verifiedChunkUpdate = Long.MIN_VALUE;
+         private int goldleaf$verifiedChunkEpoch = Integer.MIN_VALUE;
++        private long @Nullable [] goldleaf$denseBits;
++
++        private void goldleaf$setDenseBit(final ServerPlayerConnection conn) {
++            if (conn == null) {
++                return;
++            }
++            final ServerPlayer player = conn.getPlayer();
++            if (player == null) {
++                return;
++            }
++            final int slot = player.goldleaf$getOrAssignTrackerDenseSlot();
++            final int word = slot >>> 6;
++            long[] bits = this.goldleaf$denseBits;
++            if (bits == null || word >= bits.length) {
++                final int newLen = Math.max(word + 1, bits == null ? 2 : bits.length << 1);
++                bits = bits == null ? new long[newLen] : java.util.Arrays.copyOf(bits, newLen);
++                this.goldleaf$denseBits = bits;
++            }
++            bits[word] |= (1L << slot);
++        }
++
++        private void goldleaf$clearDenseBit(final Object obj) {
++            final long[] bits = this.goldleaf$denseBits;
++            if (bits == null || !(obj instanceof ServerPlayerConnection conn)) {
++                return;
++            }
++            final ServerPlayer player = conn.getPlayer();
++            if (player == null) {
++                return;
++            }
++            final int slot = player.goldleaf$trackerDenseSlot;
++            if (slot >= 0) {
++                final int word = slot >>> 6;
++                if (word < bits.length) {
++                    bits[word] &= ~(1L << slot);
++                }
++            }
++        }
++
++        private void goldleaf$rebuildDenseBits() {
++            final long[] bits = this.goldleaf$denseBits;
++            if (bits != null) {
++                java.util.Arrays.fill(bits, 0L);
++            }
++            for (final ServerPlayerConnection conn : this) {
++                this.goldleaf$setDenseBit(conn);
++            }
++        }
++
++        public boolean goldleaf$fastContains(final ServerPlayer player, final ServerPlayerConnection conn) {
++            final int slot = player.goldleaf$trackerDenseSlot;
++            if (slot >= 0) {
++                final long[] bits = this.goldleaf$denseBits;
++                if (bits == null) {
++                    return false;
++                }
++                final int word = slot >>> 6;
++                return word < bits.length && (bits[word] & (1L << slot)) != 0L;
++            }
++            return this.contains(conn);
++        }
++
++        public int goldleaf$copyRawInto(final ServerPlayerConnection[] dst) {
++            final Object[] keys = this.key;
++            int out = 0;
++            final int limit = dst.length;
++            if (keys != null) {
++                for (int i = 0, len = keys.length; i < len && out < limit; i++) {
++                    final Object k = keys[i];
++                    if (k != null) {
++                        dst[out++] = (ServerPlayerConnection) k;
++                    }
++                }
++            }
++            return out;
++        }
+ 
+         public int mutationEpoch() {
+             return this.mutationEpoch;
+@@ -1492,6 +1571,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         @Override
+         public boolean add(final ServerPlayerConnection k) {
+             if (super.add(k)) {
++                this.goldleaf$setDenseBit(k);
+                 this.goldleaf$onMutated();
+                 return true;
+             }
+@@ -1501,6 +1581,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         @Override
+         public boolean remove(final Object k) {
+             if (super.remove(k)) {
++                this.goldleaf$clearDenseBit(k);
+                 this.goldleaf$onMutated();
+                 return true;
+             }
+@@ -1512,12 +1593,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             if (!this.isEmpty() || this.goldleaf$broadcastCache != null || this.goldleaf$verifiedChunk != null) {
+                 this.goldleaf$onMutated();
+             }
++            if (this.goldleaf$denseBits != null) {
++                java.util.Arrays.fill(this.goldleaf$denseBits, 0L);
++            }
+             super.clear();
+         }
+ 
+         @Override
+         public boolean removeIf(final java.util.function.Predicate<? super ServerPlayerConnection> filter) {
+             if (super.removeIf(filter)) {
++                this.goldleaf$rebuildDenseBits();
+                 this.goldleaf$onMutated();
+                 return true;
+             }
+@@ -1541,6 +1626,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 @Override
+                 public void remove() {
+                     delegate.remove();
++                    VersionedSeenBySet.this.goldleaf$rebuildDenseBits();
+                     VersionedSeenBySet.this.goldleaf$onMutated();
+                 }
+ 
+@@ -1657,10 +1743,6 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     final ChunkPos entityChunkPos = this.entity.chunkPosition();
+                     final int entityChunkX = entityChunkPos.x();
+                     final int entityChunkZ = entityChunkPos.z();
+-                    final io.papermc.paper.spi.TrackerChunkViewerCache.ChunkViewerSnapshot snap = viewerCache.getOrBuild(
+-                        entityChunkPos.pack(), entityChunkX, entityChunkZ, chunk, playersRaw, playerCount, ChunkMap.this
+-                    );
+-
+                     final double ex = this.entity.getX();
+                     final double ey = this.entity.getY();
+                     final double ez = this.entity.getZ();
+@@ -1670,6 +1752,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         : 0;
+                     final boolean stormActive = stormGov != null && stormGov.isStormActive(chunkNonPlayers);
+                     final byte stormTier = stormActive ? stormGov.priorityTier(this.entity) : 0;
++                    final boolean cosmeticStormEntity =
++                        stormActive && stormTier == dev.leafcraft.goldleaf.network.TrackerEntityStormGovernor.TIER_COSMETIC;
++                    if (cosmeticStormEntity
++                        && chunk == this.lastTrackedChunk
++                        && ((trackerTickId + this.entity.getId()) % 20L) != 0L) {
++                        return;
++                    }
+                     final int effectiveRange = stormActive
+                         ? stormGov.effectiveTrackingRangeForTier(stormTier, baseEffectiveRange, chunkNonPlayers)
+                         : baseEffectiveRange;
+@@ -1692,6 +1781,27 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         && this.goldleaf$verifiedChunk == chunk
+                         && this.goldleaf$verifiedChunkUpdate == currViewUpdate;
+ 
++                    // O(1) region-box unchanged-crowd fast path: skips building per-chunk ChunkViewerSnapshot completely (ADR-051).
++                    if (viewUnchanged
++                        && !this.goldleaf$hasDeferredPairing
++                        && this.goldleaf$verifiedSeenByEpoch == this.goldleaf$versionedSeenBy.mutationEpoch()
++                        && this.goldleaf$versionedSeenBy.size() == this.goldleaf$verifiedSeenBySize
++                        && visibleByDefault
++                        && !entityDeadPlayer
++                        && entityBroadcastAlwaysTrue
++                        && chunk.goldleaf$isTrackedCacheValid(playerCount)
++                        && chunk.goldleaf$isCachedAllTracked()
++                        && viewerCache.isEntityWithinRegionSimpleBox(playerCount, ex, ey, ez, effectiveRange, rangeYSq)) {
++                        this.lastChunkUpdate = currChunkUpdate;
++                        viewerCache.recordO1Skip();
++                        return;
++                    }
++
++                    final io.papermc.paper.spi.TrackerChunkViewerCache.ChunkViewerSnapshot snap = viewerCache.getOrBuild(
++                        entityChunkPos.pack(), entityChunkX, entityChunkZ, chunk, playersRaw, playerCount, ChunkMap.this,
++                        ChunkMap.this.level.getCurrentWorldData()
++                    );
++
+                     // O(1) unchanged-crowd fast path: provably zero visibility deltas, zero events, zero seenBy mutations.
+                     if (viewUnchanged
+                         && !this.goldleaf$hasDeferredPairing
+@@ -1844,7 +1954,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         if (visibleToPlayer) {
+                             visibleNonSelfCount++;
+                             final ServerPlayerConnection conn = vConns[i];
+-                            if (!this.goldleaf$versionedSeenBy.contains(conn)) {
++                            if (!this.goldleaf$versionedSeenBy.goldleaf$fastContains(player, conn)) {
+                                 if (stormActive
+                                     && stormTier == dev.leafcraft.goldleaf.network.TrackerEntityStormGovernor.TIER_COSMETIC
+                                     && !stormGov.tryConsumeSpawnBudget(player, stormTier, trackerTickId)) {
+@@ -1872,7 +1982,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                             }
+                         } else {
+                             allNonSelfVisible = false;
+-                            if (!this.goldleaf$versionedSeenBy.isEmpty()) {
++                            if (!this.goldleaf$versionedSeenBy.isEmpty()
++                                && this.goldleaf$versionedSeenBy.goldleaf$fastContains(player, vConns[i])) {
++                                if (cosmeticStormEntity && !entityDeadPlayer
++                                    && (flag & io.papermc.paper.spi.TrackerChunkViewerCache.FLAG_ELIGIBLE) != 0) {
++                                    // +8 block removal hysteresis prevents add/remove thrashing at clamped storm border.
++                                    final double hdx = vx[i] - ex;
++                                    final double hdz = vz[i] - ez;
++                                    final double holdRange = Math.min(effectiveRange + 8, vDist[i]);
++                                    if ((hdx * hdx + hdz * hdz) <= (holdRange * holdRange)) {
++                                        continue;
++                                    }
++                                }
+                                 this.removePlayer(player);
+                             }
+                         }
+@@ -1881,7 +2002,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+             }
+ 
+-            if (!chunkUnchanged) {
++            if (!chunkUnchanged && !(ranSnapshotLoop && this.goldleaf$versionedSeenBy.size() == visibleNonSelfCount)) {
+                 // need to purge any players possible not in the chunk list
+                 // Paper start - allocation-free seenBy purge
+                 if (io.papermc.paper.spi.PaperNetworkSpi.isEntityTrackerAllocationFreePurgeEnabled()) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index a72ecbb2011fc6df53a08db45e5711c8ab85bc7d..ba9fc77bb02f8c699eebe1d018d7fa73797be35d 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -826,6 +826,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             && this.level.environmentAttributes().paper$isNaturalMobSpawnsReadOnlySafe()
+             && !generator.paper$hasCustomGetMobsAt();
+ 
++        final long currentGameTime = this.level.getGameTime();
++        final boolean effectiveTravelDamping = travelDampingEnabled
++            && dev.leafcraft.goldleaf.scheduler.SpawnPacingController.prepareTickFastTravelers(
++                regionizedWorldData, currentGameTime, localPlayers, travelSpeedBps, travelSustainTicks
++            );
+         int regionSpawnBudget = initialRegionSpawnBudget;
+         if (!canRunParallelProposals) {
+             for (int i = 0; i < chunkCount; i++) {
+@@ -844,7 +849,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                     worldBorder,
+                     true,
+                     regionSpawnBudget,
+-                    travelDampingEnabled,
++                    effectiveTravelDamping,
+                     travelSpeedBps,
+                     travelSustainTicks,
+                     travelDampAnimals
+@@ -858,6 +863,69 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         final Consumer<net.minecraft.world.entity.Entity> trackEntity = perPlayerMobSpawns ? chunkMap::updatePlayerMobTypeMap : null;
+         final boolean rainingAndThundering = thunderAllowed && this.level.isRaining() && this.level.isThundering();
+ 
++        final int[] resolvedCategoryLimits = new int[catCount];
++        final int[] maxMobCountByCategory = perPlayerMobSpawns ? new int[catCount] : null;
++        boolean allLocalPlayersInSlotTable = false;
++        final int[] precomputedMobCounts;
++        final int mobCountSlotStride;
++        if (perPlayerMobSpawns) {
++            int maxPlayerSlot = -1;
++            boolean everySlotValid = true;
++            for (int pi = 0, plen = localPlayers.size(); pi < plen; pi++) {
++                final ServerPlayer p = localPlayers.get(pi);
++                if (p != null) {
++                    final int s = p.goldleaf$getOrAssignTrackerDenseSlot();
++                    if (s < 0 || s >= 4096) {
++                        everySlotValid = false;
++                    } else if (s > maxPlayerSlot) {
++                        maxPlayerSlot = s;
++                    }
++                }
++            }
++            for (int c = 0; c < catCount; c++) {
++                final MobCategory mobCategory = spawningCategories.get(c);
++                if (categoryLimits != null) {
++                    resolvedCategoryLimits[c] = categoryLimits[mobCategory.ordinal()];
++                } else {
++                    int l = mobCategory.getMaxInstancesPerChunk();
++                    final org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
++                    if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
++                        l = this.level.getWorld().getSpawnLimit(spawnCategory);
++                    }
++                    resolvedCategoryLimits[c] = l;
++                }
++            }
++            if (maxPlayerSlot >= 0 && maxPlayerSlot < 4096) {
++                mobCountSlotStride = maxPlayerSlot + 1;
++                precomputedMobCounts = new int[catCount * mobCountSlotStride];
++                java.util.Arrays.fill(precomputedMobCounts, -1);
++                allLocalPlayersInSlotTable = everySlotValid;
++                for (int pi = 0, plen = localPlayers.size(); pi < plen; pi++) {
++                    final ServerPlayer p = localPlayers.get(pi);
++                    if (p != null) {
++                        final int slot = p.goldleaf$trackerDenseSlot;
++                        if (slot >= 0 && slot < mobCountSlotStride) {
++                            for (int c = 0; c < catCount; c++) {
++                                final int cnt = chunkMap.getMobCountNear(p, spawningCategories.get(c));
++                                precomputedMobCounts[c * mobCountSlotStride + slot] = cnt;
++                                if (cnt > maxMobCountByCategory[c]) {
++                                    maxMobCountByCategory[c] = cnt;
++                                }
++                            }
++                        } else {
++                            allLocalPlayersInSlotTable = false;
++                        }
++                    }
++                }
++            } else {
++                mobCountSlotStride = 0;
++                precomputedMobCounts = null;
++            }
++        } else {
++            mobCountSlotStride = 0;
++            precomputedMobCounts = null;
++        }
++
+         final int maxSlots = chunkCount * catCount;
+         final LevelChunk[] slotChunks = new LevelChunk[maxSlots];
+         final MobCategory[] slotCategories = new MobCategory[maxSlots];
+@@ -895,9 +963,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                 (allowSpawnRangeFastPath && tracked != null)
+                     ? tracked.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE)
+                     : null;
+-            final boolean allNearbyFastTraveling = travelDampingEnabled
+-                && dev.leafcraft.goldleaf.scheduler.SpawnPacingController.areAllNearbyPlayersFastTraveling(
+-                    chunkPos.x(), chunkPos.z(), inRange, localPlayers, travelSpeedBps, travelSustainTicks
++            final boolean allNearbyFastTraveling = effectiveTravelDamping
++                && dev.leafcraft.goldleaf.scheduler.SpawnPacingController.areAllNearbyPlayersFastTravelingCached(
++                    regionizedWorldData, currentGameTime, chunkPos.x(), chunkPos.z(), inRange, localPlayers, travelSpeedBps, travelSustainTicks
+                 );
+ 
+             for (int c = 0; c < catCount; c++) {
+@@ -909,29 +977,30 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                 final boolean canSpawn;
+                 int limit = 0;
+                 if (perPlayerMobSpawns) {
+-                    if (categoryLimits != null) {
+-                        limit = categoryLimits[mobCategory.ordinal()];
++                    limit = resolvedCategoryLimits[c];
++                    if (allLocalPlayersInSlotTable && maxMobCountByCategory[c] < limit && inRange.size() <= localPlayers.size()) {
++                        canSpawn = true;
+                     } else {
+-                        int l = mobCategory.getMaxInstancesPerChunk();
+-                        final org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
+-                        if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
+-                            l = this.level.getWorld().getSpawnLimit(spawnCategory);
+-                        }
+-                        limit = l;
+-                    }
+-                    int minDiff = Integer.MAX_VALUE;
+-                    final ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
+-                    for (int k = 0, len = inRange.size(); k < len; k++) {
+-                        final int diff = limit - chunkMap.getMobCountNear(backingSet[k], mobCategory);
+-                        if (diff <= 0) {
+-                            minDiff = 0;
+-                            break;
+-                        }
+-                        if (diff < minDiff) {
+-                            minDiff = diff;
++                        int minDiff = Integer.MAX_VALUE;
++                        final ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
++                        final int catOffset = c * mobCountSlotStride;
++                        for (int k = 0, len = inRange.size(); k < len; k++) {
++                            final ServerPlayer sp = backingSet[k];
++                            final int slot = precomputedMobCounts != null ? sp.goldleaf$trackerDenseSlot : -1;
++                            final int mobNear = (slot >= 0 && slot < mobCountSlotStride && precomputedMobCounts[catOffset + slot] >= 0)
++                                ? precomputedMobCounts[catOffset + slot]
++                                : chunkMap.getMobCountNear(sp, mobCategory);
++                            final int diff = limit - mobNear;
++                            if (diff <= 0) {
++                                minDiff = 0;
++                                break;
++                            }
++                            if (diff < minDiff) {
++                                minDiff = diff;
++                            }
+                         }
++                        canSpawn = minDiff != Integer.MAX_VALUE && minDiff > 0;
+                     }
+-                    canSpawn = minDiff != Integer.MAX_VALUE && minDiff > 0;
+                 } else {
+                     canSpawn = NaturalSpawner.paper$canSpawnForCategoryLocal(spawnCookie, mobCategory, chunkPos);
+                 }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 20e642bb535c8b834a853f531de51c159bfbf50b..ae20d87146f551f93d30015769dac016a82a90b5 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -469,6 +469,32 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+     // GoldLeaf end - explicit synthetic player tag (ADR-015)
+     public com.destroystokyo.paper.event.entity.@Nullable PlayerNaturallySpawnCreaturesEvent playerNaturallySpawnedEvent; // Paper - PlayerNaturallySpawnCreaturesEvent
++    // GoldLeaf start - dense O(1) tracker bitset slot recycled on removeEntity (S-001, S-002)
++    private static final java.util.concurrent.atomic.AtomicInteger GOLDLEAF_NEXT_TRACKER_SLOT =
++        new java.util.concurrent.atomic.AtomicInteger();
++    private static final java.util.concurrent.ConcurrentLinkedQueue<Integer> GOLDLEAF_FREE_TRACKER_SLOTS =
++        new java.util.concurrent.ConcurrentLinkedQueue<>();
++    public int goldleaf$trackerDenseSlot = -1;
++
++    public int goldleaf$getOrAssignTrackerDenseSlot() {
++        int slot = this.goldleaf$trackerDenseSlot;
++        if (slot >= 0) {
++            return slot;
++        }
++        final Integer recycled = GOLDLEAF_FREE_TRACKER_SLOTS.poll();
++        slot = recycled != null ? recycled.intValue() : GOLDLEAF_NEXT_TRACKER_SLOT.getAndIncrement();
++        this.goldleaf$trackerDenseSlot = slot;
++        return slot;
++    }
++
++    public void goldleaf$releaseTrackerDenseSlot() {
++        final int slot = this.goldleaf$trackerDenseSlot;
++        if (slot >= 0) {
++            this.goldleaf$trackerDenseSlot = -1;
++            GOLDLEAF_FREE_TRACKER_SLOTS.offer(slot);
++        }
++    }
++    // GoldLeaf end - dense O(1) tracker bitset slot
+     // GoldLeaf start - region-thread-confined traveling-player spawn damping speed EMA (F-001, goldleaf-ADR-008)
+     private double goldleafLastSpawnTrackX = Double.NaN;
+     private double goldleafLastSpawnTrackZ = Double.NaN;
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index fd1114cfb6341c9b529c7b0976ca214ab21b7929..b331770bb9cc12c9f988dc0cb3f7bd41389fee47 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -2938,10 +2938,26 @@ public class ServerGamePacketListenerImpl
+         double maxRange = Math.max(this.player.blockInteractionRange(), this.player.entityInteractionRange()); // todo flawed
+         // SPIGOT-5607: Only call interact event if no block or entity is being clicked. Use bukkit ray trace method, because it handles blocks and entities at the same time
+         // SPIGOT-7429: Make sure to call PlayerInteractEvent for spectators and non-pickable entities
+-        org.bukkit.util.RayTraceResult result = this.player.level().getWorld().rayTrace(origin, origin.getDirection(), maxRange, org.bukkit.FluidCollisionMode.NEVER, false, 0.0, entity -> { // Paper - Call interact event; change raySize from 0.1 to 0.0
+-            Entity handle = ((CraftEntity) entity).getHandle();
+-            return entity != this.player.getBukkitEntity() && this.player.getBukkitEntity().canSee(entity) && !handle.isSpectator() && handle.isPickable() && !handle.isPassengerOfSameVehicle(this.player);
+-        });
++        final org.bukkit.util.Vector rayDir = origin.getDirection();
++        final double rayStartX = origin.getX();
++        final double rayStartZ = origin.getZ();
++        final double rayEndX = rayStartX + rayDir.getX() * maxRange;
++        final double rayEndZ = rayStartZ + rayDir.getZ() * maxRange;
++        final int minRayChunkX = (Mth.floor(Math.min(rayStartX, rayEndX)) - 2) >> 4;
++        final int maxRayChunkX = (Mth.floor(Math.max(rayStartX, rayEndX)) + 2) >> 4;
++        final int minRayChunkZ = (Mth.floor(Math.min(rayStartZ, rayEndZ)) - 2) >> 4;
++        final int maxRayChunkZ = (Mth.floor(Math.max(rayStartZ, rayEndZ)) + 2) >> 4;
++        final org.bukkit.util.RayTraceResult result;
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
++                this.player.level(), minRayChunkX, minRayChunkZ, maxRayChunkX, maxRayChunkZ
++        )) {
++            result = this.player.level().getWorld().rayTrace(origin, rayDir, maxRange, org.bukkit.FluidCollisionMode.NEVER, false, 0.0, entity -> { // Paper - Call interact event; change raySize from 0.1 to 0.0
++                Entity handle = ((CraftEntity) entity).getHandle();
++                return entity != this.player.getBukkitEntity() && this.player.getBukkitEntity().canSee(entity) && !handle.isSpectator() && handle.isPickable() && !handle.isPassengerOfSameVehicle(this.player);
++            });
++        } else {
++            result = null;
++        }
+         if (result == null) {
+             CraftEventFactory.callPlayerInteractEvent(this.player, Action.LEFT_CLICK_AIR, this.player.getInventory().getSelectedItem(), InteractionHand.MAIN_HAND);
+         } else { // Paper start - Call interact event
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 8487ec39f02c05f13d8dfe59bc445864796baf54..82a744bb0047a2939e0d3294fd7de4ce5509534e 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -269,6 +269,7 @@ public abstract class Entity
+     private int id = 0;
+     public dev.leafcraft.goldleaf.compute.@Nullable RegionEntitySlabState goldleafSlabState; // GoldLeaf - persistent write-through DMA slab owner (F-001)
+     public int goldleafSlabSlot = -1; // GoldLeaf - EntityComputeSlab O(1) dense slot (zero HashMap lookups)
++    public volatile io.papermc.paper.threadedregions.@Nullable RegionizedWorldData goldleaf$owningWorldData; // GoldLeaf - O(1) RegionizedWorldData#hasEntity check (F-001)
+     public boolean blocksBuilding;
+     public ImmutableList<Entity> passengers = ImmutableList.of();
+     protected int boardingCooldown;
+@@ -405,19 +406,45 @@ public abstract class Entity
+     public volatile long goldleaf$lastTickedGameTime = Long.MIN_VALUE;
+     public boolean goldleaf$dormant;
+     private int goldleaf$nonMobQuietTicks;
++    private double goldleaf$sleepAnchorX;
++    private double goldleaf$sleepAnchorZ;
++    private boolean goldleaf$sleepAnchorSet;
+ 
+     public int goldleaf$incrementNonMobQuietTicks() {
+-        final int next = this.goldleaf$nonMobQuietTicks + 1;
++        return this.goldleaf$advanceNonMobQuietTicks(1);
++    }
++
++    public int goldleaf$advanceNonMobQuietTicks(final int delta) {
++        final int next = this.goldleaf$nonMobQuietTicks + Math.max(1, delta);
+         this.goldleaf$nonMobQuietTicks = next;
+         return next;
+     }
+ 
++    public boolean goldleaf$checkEquilibriumAnchor(final double x, final double z, final double maxRadiusSq) {
++        if (!this.goldleaf$sleepAnchorSet) {
++            this.goldleaf$sleepAnchorX = x;
++            this.goldleaf$sleepAnchorZ = z;
++            this.goldleaf$sleepAnchorSet = true;
++            return true;
++        }
++        final double dx = x - this.goldleaf$sleepAnchorX;
++        final double dz = z - this.goldleaf$sleepAnchorZ;
++        if ((dx * dx + dz * dz) <= maxRadiusSq) {
++            return true;
++        }
++        this.goldleaf$sleepAnchorX = x;
++        this.goldleaf$sleepAnchorZ = z;
++        return false;
++    }
++
+     public void goldleaf$resetNonMobQuietTicks() {
+         this.goldleaf$nonMobQuietTicks = 0;
++        this.goldleaf$sleepAnchorSet = false;
+     }
+ 
+     public void goldleaf$wakeFromSleep(final boolean blockMutation) {
+         this.goldleaf$nonMobQuietTicks = 0;
++        this.goldleaf$sleepAnchorSet = false;
+         io.papermc.paper.spi.EntitySleepSpi.wakeEntity(this, blockMutation);
+     }
+     // GoldLeaf end - ADR-049 tickless NO_HZ double-tick guard & unified wake hook
+@@ -2746,7 +2773,9 @@ public abstract class Entity
+     public void push(final double xa, final double ya, final double za, @Nullable Entity pushingEntity) {
+         // Paper end - Add EntityKnockbackByEntityEvent and EntityPushedByEntityAttackEvent
+         if (Double.isFinite(xa) && Double.isFinite(ya) && Double.isFinite(za)) {
+-            this.goldleaf$wakeFromSleep(false);
++            if (this.goldleaf$dormant || (xa * xa + ya * ya + za * za) > 1.0E-2D) {
++                this.goldleaf$wakeFromSleep(false);
++            }
+             // Paper start - Add EntityKnockbackByEntityEvent and EntityPushedByEntityAttackEvent
+             org.bukkit.util.Vector delta = new org.bukkit.util.Vector(xa, ya, za);
+             if (pushingEntity != null) {
+@@ -6241,7 +6270,8 @@ public abstract class Entity
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.deltaMovement = deltaMovement;
+             } // Paper - detailed watchdog information
+-            if (deltaMovement.x != 0.0D || deltaMovement.y > 1.0E-6D || deltaMovement.z != 0.0D) {
++            if (this.goldleaf$dormant
++                && (deltaMovement.x != 0.0D || deltaMovement.y > 1.0E-6D || deltaMovement.z != 0.0D)) {
+                 this.goldleaf$wakeFromSleep(false);
+             }
+         }
+@@ -6349,6 +6379,10 @@ public abstract class Entity
+         // Paper end - Block invalid positions and bounding box
+         boolean posChanged = this.position.x != x || this.position.y != y || this.position.z != z;
+         if (posChanged) { // Folia - region threading
++            final Vec3 oldPosition = this.position;
++            final BlockPos oldBlockPosition = this.blockPosition;
++            final ChunkPos oldChunkPosition = this.chunkPosition;
++            final BlockState oldInBlockState = this.inBlockState;
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.position = new Vec3(x, y, z);
+             } // Paper - detailed watchdog information
+@@ -6363,7 +6397,18 @@ public abstract class Entity
+                 }
+             }
+ 
+-            this.levelCallback.onMove();
++            try {
++                this.levelCallback.onMove();
++            } catch (final Throwable throwable) {
++                // Folia - roll back position/chunkPosition if EntityLookup#moveEntity rejects an off-region move
++                synchronized (this.posLock) {
++                    this.position = oldPosition;
++                }
++                this.blockPosition = oldBlockPosition;
++                this.chunkPosition = oldChunkPosition;
++                this.inBlockState = oldInBlockState;
++                throw throwable;
++            }
+             if (!this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
+                 if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
+                     serverLevel.getWaypointManager().updateWaypoint(waypoint);
+diff --git a/net/minecraft/world/entity/ExperienceOrb.java b/net/minecraft/world/entity/ExperienceOrb.java
+index b8380d23b0a625d402d4a41577f00ed148b43cb2..15c336a25b049e0fb0e2e45d7e4e6f2d8f4f4457 100644
+--- a/net/minecraft/world/entity/ExperienceOrb.java
++++ b/net/minecraft/world/entity/ExperienceOrb.java
+@@ -203,13 +203,23 @@ public class ExperienceOrb extends Entity {
+             this.age++;
+             if (this.age >= 6000) {
+                 this.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DESPAWN); // CraftBukkit - add Bukkit remove cause
+-            } else if (!this.level().isClientSide() && !this.isRemoved() && this.followingPlayer == null) {
+-                io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+-                    (ServerLevel) this.level(),
+-                    this.level().getCurrentWorldData(),
+-                    this,
+-                    this.level().getGameTime()
+-                );
++            } else if (!this.level().isClientSide() && !this.isRemoved()) {
++                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level().getCurrentWorldData();
++                if (worldData != null && worldData.paper$extensions != null) {
++                    final dev.leafcraft.goldleaf.compute.OrbMergeSpatialHash orbHash =
++                        dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ORB_MERGE_HASH.get(worldData);
++                    if (orbHash != null) {
++                        orbHash.updateCellIfMoved(this);
++                    }
++                }
++                if (this.followingPlayer == null) {
++                    io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
++                        (ServerLevel) this.level(),
++                        worldData,
++                        this,
++                        this.level().getGameTime()
++                    );
++                }
+             }
+         }
+     }
+@@ -218,6 +228,11 @@ public class ExperienceOrb extends Entity {
+     public void inactiveTick() {
+         super.inactiveTick();
+         if (!this.level().isClientSide() && !this.isRemoved() && this.followingPlayer == null) {
++            if (!this.onGround()) {
++                this.tick();
++                return;
++            }
++            this.goldleaf$advanceNonMobQuietTicks(19);
+             io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+                 (ServerLevel) this.level(),
+                 this.level().getCurrentWorldData(),
+@@ -277,8 +292,34 @@ public class ExperienceOrb extends Entity {
+         return this.getOnPos(0.999999F);
+     }
+ 
++    private static final ThreadLocal<java.util.ArrayList<ExperienceOrb>> GOLDLEAF_ORB_MERGE_SCRATCH =
++        ThreadLocal.withInitial(() -> new java.util.ArrayList<>(16));
++
+     private void scanForMerges() {
+         if (this.level() instanceof ServerLevel) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level().getCurrentWorldData();
++            if (worldData != null && worldData.paper$extensions != null) {
++                final dev.leafcraft.goldleaf.compute.OrbMergeSpatialHash orbHash =
++                    dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ORB_MERGE_HASH.get(worldData);
++                if (orbHash != null) {
++                    orbHash.updateCellIfMoved(this);
++                    final int orbGroups = io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA);
++                    final java.util.ArrayList<ExperienceOrb> candidates = GOLDLEAF_ORB_MERGE_SCRATCH.get();
++                    candidates.clear();
++                    try {
++                        orbHash.collectMergeCandidates(this, this.getBoundingBox().inflate(0.5), orbGroups, candidates);
++                        for (int i = 0, n = candidates.size(); i < n; i++) {
++                            final ExperienceOrb orb = candidates.get(i);
++                            if (!this.isRemoved() && !orb.isRemoved()) {
++                                this.merge(orb);
++                            }
++                        }
++                    } finally {
++                        candidates.clear();
++                    }
++                    return;
++                }
++            }
+             for (ExperienceOrb orb : this.level().getEntities(EntityTypeTest.forClass(ExperienceOrb.class), this.getBoundingBox().inflate(0.5), this::canMerge)) {
+                 this.merge(orb);
+             }
+@@ -307,10 +348,27 @@ public class ExperienceOrb extends Entity {
+     private static boolean tryMergeToExisting(final ServerLevel level, final Vec3 pos, final int value) {
+         // Paper - TODO some other event for this kind of merge
+         AABB box = AABB.ofSize(pos, 1.0, 1.0, 1.0);
+-        int id = level.getRandom().nextInt(io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA)); // Paper - Configure how many orb groups per area
++        int orbGroups = io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA); // Paper - Configure how many orb groups per area
++        int id = level.getRandom().nextInt(orbGroups);
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level.getCurrentWorldData();
++        if (worldData != null && worldData.paper$extensions != null) {
++            final dev.leafcraft.goldleaf.compute.OrbMergeSpatialHash orbHash =
++                dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ORB_MERGE_HASH.get(worldData);
++            if (orbHash != null && orbHash.size() > 0) {
++                final ExperienceOrb orb = orbHash.findMergeTarget(box, id, value, orbGroups);
++                if (orb != null) {
++                    orb.goldleaf$wakeFromSleep(false);
++                    orb.count++;
++                    orb.age = 0;
++                    return true;
++                }
++                return false;
++            }
++        }
+         List<ExperienceOrb> orbs = level.getEntities(EntityTypeTest.forClass(ExperienceOrb.class), box, orbx -> canMerge(orbx, id, value));
+         if (!orbs.isEmpty()) {
+             ExperienceOrb orb = orbs.get(0);
++            orb.goldleaf$wakeFromSleep(false);
+             orb.count++;
+             orb.age = 0;
+             return true;
+diff --git a/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java b/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
+index 8aeea55380462421cde43afb4b2fb0ce44b65195..a3208b5a705227d84d5003d7c531e3be14e06e32 100644
+--- a/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
+@@ -24,7 +24,14 @@ public class NearestItemSensor extends Sensor<Mob> {
+     @Override
+     protected void doTick(final ServerLevel level, final Mob body) {
+         Brain<?> brain = body.getBrain();
+-        List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, body.getBoundingBox().inflate(32.0, 16.0, 32.0), item -> item.closerThan(body, MAX_DISTANCE_TO_WANTED_ITEM) && body.wantsToPickUp(level, item.getItem())); // Paper - Perf: Move predicate into getEntities
++        final net.minecraft.world.phys.AABB searchBox = body.getBoundingBox().inflate(32.0, 16.0, 32.0);
++        if (body instanceof net.minecraft.world.entity.npc.villager.Villager villager
++            && !((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel) level).moonrise$getEntityLookup()
++                .goldleaf$anyChunkMayHaveVillagerItem(villager, searchBox)) {
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM, Optional.empty());
++            return;
++        }
++        List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, searchBox, item -> item.closerThan(body, MAX_DISTANCE_TO_WANTED_ITEM) && body.wantsToPickUp(level, item.getItem())); // Paper - Perf: Move predicate into getEntities
+         items.sort(Comparator.comparingDouble(body::distanceToSqr));
+         // Paper start - Perf: remove streams from hot code
+         ItemEntity nearest = null;
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index a6eaa12e004b8ab7a78fd0a4467f538025dc8631..92ef4c22db68c9be515b6a0a6a1d8a161d2b3b4d 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -146,7 +146,12 @@ public class ItemEntity extends Entity implements TraceableEntity {
+             // CraftBukkit end
+             this.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DESPAWN); // CraftBukkit - add Bukkit remove cause
+         } else if (!this.level().isClientSide() && !this.isRemoved()) {
++            if (!this.onGround()) {
++                this.tick();
++                return;
++            }
+             final ServerLevel serverLevel = (ServerLevel) this.level();
++            this.goldleaf$advanceNonMobQuietTicks(19);
+             io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+                 serverLevel, serverLevel.getCurrentWorldData(), this, serverLevel.getGameTime()
+             );
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index 4ac81ba6000b25c2ed4792e9676f1ed13977b4c5..0c2e092d9cff027e5d3d1fdafab7ffd0d4dd66cc 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -510,10 +510,19 @@ public abstract class Player extends Avatar implements ContainerUser {
+             }
+ 
+             final List<Entity> entities;
+-            if (this.level() instanceof ServerLevel serverLevel
+-                && serverLevel.getCurrentWorldData().goldleaf$getTickingItemCount() == 0) {
++            if (this.level() instanceof ServerLevel serverLevel) {
+                 entities = Lists.newArrayList();
+                 serverLevel.moonrise$getEntityLookup().goldleaf$getNonItemEntities(this, pickupArea, entities, null);
++                if (serverLevel.getCurrentWorldData().goldleaf$getTickingItemCount() > 0) {
++                    final List<net.minecraft.world.entity.item.ItemEntity> pickableItems = serverLevel.getEntitiesOfClass(
++                        net.minecraft.world.entity.item.ItemEntity.class,
++                        pickupArea,
++                        it -> it.pickupDelay <= 0
++                    );
++                    if (!pickableItems.isEmpty()) {
++                        entities.addAll(pickableItems);
++                    }
++                }
+             } else {
+                 entities = this.level().getEntities(
+                     this,
+diff --git a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+index 50917de02eaf973e941ea5a681625dea70726cc1..de5db8a4cfb08d889fe4927a4e320f02cdb17939 100644
+--- a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
++++ b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+@@ -184,13 +184,24 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         }
+     }
+ 
++    private static final ThreadLocal<java.util.ArrayList<Entity>> GOLDLEAF_BOAT_PUSH_SCRATCH =
++        ThreadLocal.withInitial(() -> new java.util.ArrayList<>(16));
++
+     @Override
+     public void push(final Entity entity) {
+         if (!this.level().paperConfig().collisions.allowVehicleCollisions && this.level().paperConfig().collisions.onlyPlayersCollide && !(entity instanceof Player)) return; // Paper - Collision option for requiring a player participant
+         if (entity instanceof AbstractBoat) {
+             if (entity.getBoundingBox().minY < this.getBoundingBox().maxY) {
++                if (entity.goldleaf$dormant
++                    && !this.isVehicle()
++                    && !entity.isVehicle()
++                    && Math.abs(this.getX() - this.xo) <= 0.15D
++                    && Math.abs(this.getZ() - this.zo) <= 0.15D) {
++                    return;
++                }
+                 // CraftBukkit start
+-                if (!this.isPassengerOfSameVehicle(entity)) {
++                if (!this.isPassengerOfSameVehicle(entity)
++                    && org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0) {
+                     org.bukkit.event.vehicle.VehicleEntityCollisionEvent event = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+                         (org.bukkit.entity.Vehicle) this.getBukkitEntity(),
+                         entity.getBukkitEntity()
+@@ -202,7 +213,8 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         } else if (entity.getBoundingBox().minY <= this.getBoundingBox().minY) {
+             // CraftBukkit start
+-            if (!this.isPassengerOfSameVehicle(entity)) {
++            if (!this.isPassengerOfSameVehicle(entity)
++                && org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0) {
+                 org.bukkit.event.vehicle.VehicleEntityCollisionEvent event = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+                     (org.bukkit.entity.Vehicle) this.getBukkitEntity(),
+                     entity.getBukkitEntity()
+@@ -277,16 +289,22 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         }
+ 
+         // CraftBukkit start
+-        org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot());
+-        org.bukkit.entity.Vehicle vehicle = (org.bukkit.entity.Vehicle) this.getBukkitEntity();
++        final boolean hasUpdateListeners = org.bukkit.event.vehicle.VehicleUpdateEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final boolean hasMoveListeners = org.bukkit.event.vehicle.VehicleMoveEvent.getHandlerList().getRegisteredListeners().length != 0;
++        if (hasUpdateListeners || hasMoveListeners) {
++            org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot());
++            org.bukkit.entity.Vehicle vehicle = (org.bukkit.entity.Vehicle) this.getBukkitEntity();
+ 
+-        new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
++            if (hasUpdateListeners) {
++                new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
++            }
+ 
+-        if (this.lastLocation != null && !this.lastLocation.equals(to)) {
+-            org.bukkit.event.vehicle.VehicleMoveEvent event = new org.bukkit.event.vehicle.VehicleMoveEvent(vehicle, this.lastLocation, to);
+-            event.callEvent();
++            if (hasMoveListeners && this.lastLocation != null && !this.lastLocation.equals(to)) {
++                org.bukkit.event.vehicle.VehicleMoveEvent event = new org.bukkit.event.vehicle.VehicleMoveEvent(vehicle, this.lastLocation, to);
++                event.callEvent();
++            }
++            this.lastLocation = vehicle.getLocation();
+         }
+-        this.lastLocation = vehicle.getLocation();
+         // CraftBukkit end
+         this.applyEffectsFromBlocks();
+         this.applyEffectsFromBlocks();
+@@ -322,24 +340,31 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         }
+ 
+-        List<Entity> entities = this.level().getPushableEntities(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F));
+-        if (!entities.isEmpty()) {
+-            boolean addNewPassengers = !this.level().isClientSide() && !(this.getControllingPassenger() instanceof Player);
+-
+-            for (Entity entity : entities) {
+-                if (!entity.hasPassenger(this)) {
+-                    if (addNewPassengers
+-                        && this.getPassengers().size() < this.getMaxPassengers()
+-                        && !entity.isPassenger()
+-                        && this.hasEnoughSpaceFor(entity)
+-                        && entity instanceof LivingEntity
+-                        && !entity.is(EntityTypeTags.CANNOT_BE_PUSHED_ONTO_BOATS)) {
+-                        entity.startRiding(this);
+-                    } else {
+-                        this.push(entity);
++        final java.util.ArrayList<Entity> entities = GOLDLEAF_BOAT_PUSH_SCRATCH.get();
++        entities.clear();
++        try {
++            this.level().getPushableEntitiesInto(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F), entities);
++            if (!entities.isEmpty()) {
++                boolean addNewPassengers = !this.level().isClientSide() && !(this.getControllingPassenger() instanceof Player);
++
++                for (int ei = 0, elen = entities.size(); ei < elen; ei++) {
++                    final Entity entity = entities.get(ei);
++                    if (!entity.hasPassenger(this)) {
++                        if (addNewPassengers
++                            && this.getPassengers().size() < this.getMaxPassengers()
++                            && !entity.isPassenger()
++                            && this.hasEnoughSpaceFor(entity)
++                            && entity instanceof LivingEntity
++                            && !entity.is(EntityTypeTags.CANNOT_BE_PUSHED_ONTO_BOATS)) {
++                            entity.startRiding(this);
++                        } else {
++                            this.push(entity);
++                        }
+                     }
+                 }
+             }
++        } finally {
++            entities.clear();
+         }
+         if (!this.level().isClientSide() && !this.isRemoved()) {
+             io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+@@ -355,6 +380,11 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+     public void inactiveTick() {
+         super.inactiveTick();
+         if (!this.level().isClientSide() && !this.isRemoved()) {
++            if (!this.onGround()) {
++                this.tick();
++                return;
++            }
++            this.goldleaf$advanceNonMobQuietTicks(19);
+             io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+                 (net.minecraft.server.level.ServerLevel) this.level(),
+                 this.level().getCurrentWorldData(),
+@@ -519,7 +549,16 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         return maxY + 1;
+     }
+ 
++    private long goldleaf$cachedFrictionPos = Long.MIN_VALUE;
++    private long goldleaf$cachedFrictionTick = Long.MIN_VALUE;
++    private float goldleaf$cachedFrictionValue;
++
+     public float getGroundFriction() {
++        final long nowTick = this.level().getGameTime();
++        final long curPosKey = BlockPos.asLong(this.getBlockX(), this.getBlockY(), this.getBlockZ());
++        if (curPosKey == this.goldleaf$cachedFrictionPos && (nowTick - this.goldleaf$cachedFrictionTick) < 4L) {
++            return this.goldleaf$cachedFrictionValue;
++        }
+         AABB bb = this.getBoundingBox();
+         AABB box = new AABB(bb.minX, bb.minY - 0.001, bb.minZ, bb.maxX, bb.minY, bb.maxZ);
+         int x0 = Mth.floor(box.minX) - 1;
+@@ -552,7 +591,11 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         }
+ 
+-        return friction / count;
++        final float result = friction / count;
++        this.goldleaf$cachedFrictionPos = curPosKey;
++        this.goldleaf$cachedFrictionTick = nowTick;
++        this.goldleaf$cachedFrictionValue = result;
++        return result;
+     }
+ 
+     private boolean checkInWater() {
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+index 813fb388e6d909c814a0843c28e68b950cfda027..e5abf0f644c4b726564216d9b2a0c04f2aaed3e3 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+@@ -311,15 +311,21 @@ public abstract class AbstractMinecart extends VehicleEntity {
+         // this.handlePortal(); // CraftBukkit - handled in postTick
+         this.behavior.tick();
+         // CraftBukkit start
+-        org.bukkit.World bworld = this.level().getWorld();
+-        org.bukkit.Location from = new org.bukkit.Location(bworld, prevX, prevY, prevZ, prevYaw, prevPitch);
+-        org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot());
+-        org.bukkit.entity.Vehicle vehicle = (org.bukkit.entity.Vehicle) this.getBukkitEntity();
+-
+-        new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
++        final boolean hasUpdateListeners = org.bukkit.event.vehicle.VehicleUpdateEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final boolean hasMoveListeners = org.bukkit.event.vehicle.VehicleMoveEvent.getHandlerList().getRegisteredListeners().length != 0;
++        if (hasUpdateListeners || hasMoveListeners) {
++            org.bukkit.World bworld = this.level().getWorld();
++            org.bukkit.Location from = new org.bukkit.Location(bworld, prevX, prevY, prevZ, prevYaw, prevPitch);
++            org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot());
++            org.bukkit.entity.Vehicle vehicle = (org.bukkit.entity.Vehicle) this.getBukkitEntity();
++
++            if (hasUpdateListeners) {
++                new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
++            }
+ 
+-        if (!from.equals(to)) {
+-            new org.bukkit.event.vehicle.VehicleMoveEvent(vehicle, from, to).callEvent();
++            if (hasMoveListeners && !from.equals(to)) {
++                new org.bukkit.event.vehicle.VehicleMoveEvent(vehicle, from, to).callEvent();
++            }
+         }
+         // CraftBukkit end
+         this.updateFluidInteraction();
+@@ -344,6 +350,11 @@ public abstract class AbstractMinecart extends VehicleEntity {
+     public void inactiveTick() {
+         super.inactiveTick();
+         if (!this.level().isClientSide() && !this.isRemoved()) {
++            if (!this.onGround()) {
++                this.tick();
++                return;
++            }
++            this.goldleaf$advanceNonMobQuietTicks(19);
+             io.papermc.paper.spi.EntitySleepSpi.trySleepQuiescentEntity(
+                 (net.minecraft.server.level.ServerLevel) this.level(),
+                 this.level().getCurrentWorldData(),
+@@ -587,15 +598,27 @@ public abstract class AbstractMinecart extends VehicleEntity {
+             if (!entity.noPhysics && !this.noPhysics) {
+                 if (!this.level().paperConfig().collisions.allowVehicleCollisions && this.level().paperConfig().collisions.onlyPlayersCollide && !(entity instanceof Player)) return; // Paper - Collision option for requiring a player participant
+                 if (!this.hasPassenger(entity)) {
++                    if (entity instanceof AbstractMinecart otherCart
++                        && otherCart.goldleaf$dormant
++                        && !this.isVehicle()
++                        && !otherCart.isVehicle()
++                        && !this.isFurnace()
++                        && !otherCart.isFurnace()
++                        && Math.abs(this.getX() - this.xo) <= 0.15D
++                        && Math.abs(this.getZ() - this.zo) <= 0.15D) {
++                        return;
++                    }
+                     // Paper start - Collision Events
+                     if (io.papermc.paper.event.entity.EntityCollideWithEntityEvent.getHandlerList().getRegisteredListeners().length != 0 &&
+                             !new io.papermc.paper.event.entity.EntityCollideWithEntityEvent(this.getBukkitEntity(), entity.getBukkitEntity()).callEvent()) return;
+ 
+-                    org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+-                        (org.bukkit.entity.Vehicle) this.getBukkitEntity(),
+-                        entity.getBukkitEntity()
+-                    );
+-                    if (!collisionEvent.callEvent()) return;
++                    if (org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0) {
++                        org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
++                            (org.bukkit.entity.Vehicle) this.getBukkitEntity(),
++                            entity.getBukkitEntity()
++                        );
++                        if (!collisionEvent.callEvent()) return;
++                    }
+                     // Paper end - Collision Events
+                     double xa = entity.getX() - this.getX();
+                     double za = entity.getZ() - this.getZ();
+diff --git a/net/minecraft/world/entity/vehicle/minecart/NewMinecartBehavior.java b/net/minecraft/world/entity/vehicle/minecart/NewMinecartBehavior.java
+index eacf2358d0eeb9a4b07181bb01e78e781c2d069d..c27a2a8e267269a86c8c0e64ca48df622fd8f924 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/NewMinecartBehavior.java
++++ b/net/minecraft/world/entity/vehicle/minecart/NewMinecartBehavior.java
+@@ -520,22 +520,32 @@ public class NewMinecartBehavior extends MinecartBehavior {
+         return pickedUp && !pushed;
+     }
+ 
++    private static final ThreadLocal<java.util.ArrayList<Entity>> GOLDLEAF_NEW_MINECART_SCRATCH =
++        ThreadLocal.withInitial(() -> new java.util.ArrayList<>(16));
++
+     public boolean pickupEntities(final AABB hitbox) {
+         if (this.minecart.isRideable() && !this.minecart.isVehicle()) {
+-            List<Entity> entities = this.level().getEntities(this.minecart, hitbox, EntitySelector.pushableBy(this.minecart));
+-            if (!entities.isEmpty()) {
+-                for (Entity entity : entities) {
++            final boolean hasCollisionListeners =
++                org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0;
++            final java.util.ArrayList<Entity> entities = GOLDLEAF_NEW_MINECART_SCRATCH.get();
++            entities.clear();
++            try {
++                this.level().getPushableEntitiesInto(this.minecart, hitbox, entities);
++                for (int i = 0, n = entities.size(); i < n; i++) {
++                    final Entity entity = entities.get(i);
+                     if (!(entity instanceof Player)
+                         && !(entity instanceof IronGolem)
+                         && !(entity instanceof AbstractMinecart)
+                         && !this.minecart.isVehicle()
+                         && !entity.isPassenger()) {
+                         // CraftBukkit start
+-                        org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+-                            (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(),
+-                            entity.getBukkitEntity()
+-                        );
+-                        if (!collisionEvent.callEvent()) continue;
++                        if (hasCollisionListeners) {
++                            org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
++                                (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(),
++                                entity.getBukkitEntity()
++                            );
++                            if (!collisionEvent.callEvent()) continue;
++                        }
+                         // CraftBukkit end
+                         boolean pickedUp = entity.startRiding(this.minecart);
+                         if (pickedUp) {
+@@ -543,6 +553,8 @@ public class NewMinecartBehavior extends MinecartBehavior {
+                         }
+                     }
+                 }
++            } finally {
++                entities.clear();
+             }
+         }
+ 
+@@ -551,17 +563,22 @@ public class NewMinecartBehavior extends MinecartBehavior {
+ 
+     public boolean pushEntities(final AABB hitbox) {
+         boolean pushed = false;
+-        if (this.minecart.isRideable()) {
+-            List<Entity> entities = this.level().getEntities(this.minecart, hitbox, EntitySelector.pushableBy(this.minecart));
+-            if (!entities.isEmpty()) {
+-                for (Entity entity : entities) {
++        final boolean hasCollisionListeners =
++            org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final java.util.ArrayList<Entity> entities = GOLDLEAF_NEW_MINECART_SCRATCH.get();
++        entities.clear();
++        try {
++            this.level().getPushableEntitiesInto(this.minecart, hitbox, entities);
++            if (this.minecart.isRideable()) {
++                for (int i = 0, n = entities.size(); i < n; i++) {
++                    final Entity entity = entities.get(i);
+                     if (entity instanceof Player
+                         || entity instanceof IronGolem
+                         || entity instanceof AbstractMinecart
+                         || this.minecart.isVehicle()
+                         || entity.isPassenger()) {
+                         // CraftBukkit start
+-                        if (!this.minecart.isPassengerOfSameVehicle(entity)) {
++                        if (hasCollisionListeners && !this.minecart.isPassengerOfSameVehicle(entity)) {
+                             org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+                                 (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(),
+                                 entity.getBukkitEntity()
+@@ -575,23 +592,28 @@ public class NewMinecartBehavior extends MinecartBehavior {
+                         pushed = true;
+                     }
+                 }
+-            }
+-        } else {
+-            for (Entity entity : this.level().getEntities(this.minecart, hitbox)) {
+-                if (!this.minecart.hasPassenger(entity) && entity.isPushable() && entity instanceof AbstractMinecart) {
+-                    // CraftBukkit start
+-                    org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+-                        (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(),
+-                        entity.getBukkitEntity()
+-                    );
+-                    if (!collisionEvent.callEvent()) {
+-                        continue;
++            } else {
++                for (int i = 0, n = entities.size(); i < n; i++) {
++                    final Entity entity = entities.get(i);
++                    if (!this.minecart.hasPassenger(entity) && entity.isPushable() && entity instanceof AbstractMinecart) {
++                        // CraftBukkit start
++                        if (hasCollisionListeners) {
++                            org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
++                                (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(),
++                                entity.getBukkitEntity()
++                            );
++                            if (!collisionEvent.callEvent()) {
++                                continue;
++                            }
++                        }
++                        // CraftBukkit end
++                        entity.push(this.minecart);
++                        pushed = true;
+                     }
+-                    // CraftBukkit end
+-                    entity.push(this.minecart);
+-                    pushed = true;
+                 }
+             }
++        } finally {
++            entities.clear();
+         }
+ 
+         return pushed;
+diff --git a/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java b/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
+index bc646876a7f36b7073368214b86e4bb02da633ca..8191e45294ec1a9f616b2139f4d20966492c88c9 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
++++ b/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
+@@ -355,28 +355,41 @@ public class OldMinecartBehavior extends MinecartBehavior {
+         return 0.0;
+     }
+ 
++    private static final ThreadLocal<java.util.ArrayList<Entity>> GOLDLEAF_MINECART_PUSH_SCRATCH =
++        ThreadLocal.withInitial(() -> new java.util.ArrayList<>(16));
++
+     @Override
+     public boolean pushAndPickupEntities() {
+         AABB hitbox = this.minecart.getBoundingBox().inflate(0.2F, 0.0, 0.2F);
+-        if (this.minecart.isRideable() && this.getDeltaMovement().horizontalDistanceSqr() >= 0.01) {
+-            List<Entity> entities = this.level().getPushableEntities(this.minecart, hitbox);
+-            if (!entities.isEmpty()) {
+-                for (Entity entity : entities) {
++        final boolean hasCollisionListeners =
++            org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final java.util.ArrayList<Entity> entities = GOLDLEAF_MINECART_PUSH_SCRATCH.get();
++        entities.clear();
++        try {
++            this.level().getPushableEntitiesInto(this.minecart, hitbox, entities);
++            if (entities.isEmpty()) {
++                return false;
++            }
++            if (this.minecart.isRideable() && this.getDeltaMovement().horizontalDistanceSqr() >= 0.01) {
++                for (int i = 0, n = entities.size(); i < n; i++) {
++                    final Entity entity = entities.get(i);
+                     if (!(entity instanceof Player)
+                         && !(entity instanceof IronGolem)
+                         && !(entity instanceof AbstractMinecart)
+                         && !this.minecart.isVehicle()
+                         && !entity.isPassenger()) {
+                         // CraftBukkit start
+-                        org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+-                            (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(), entity.getBukkitEntity()
+-                        );
+-                        if (!collisionEvent.callEvent()) continue;
++                        if (hasCollisionListeners) {
++                            org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
++                                (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(), entity.getBukkitEntity()
++                            );
++                            if (!collisionEvent.callEvent()) continue;
++                        }
+                         // CraftBukkit end
+                         entity.startRiding(this.minecart);
+                     } else {
+                         // CraftBukkit start
+-                        if (!this.minecart.isPassengerOfSameVehicle(entity)) {
++                        if (hasCollisionListeners && !this.minecart.isPassengerOfSameVehicle(entity)) {
+                             org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+                                 (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(), entity.getBukkitEntity()
+                             );
+@@ -386,19 +399,27 @@ public class OldMinecartBehavior extends MinecartBehavior {
+                         entity.push(this.minecart);
+                     }
+                 }
+-            }
+-        } else {
+-            for (AbstractMinecart entity : this.level().getEntitiesOfClass(AbstractMinecart.class, hitbox, e -> e != this.minecart)) {
+-                if (!this.minecart.hasPassenger(entity) && entity.isPushable()) {
+-                    // CraftBukkit start
+-                    org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+-                        (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(), entity.getBukkitEntity()
+-                    );
+-                    if (!collisionEvent.callEvent()) continue;
+-                    // CraftBukkit end
+-                    entity.push(this.minecart);
++            } else {
++                for (int i = 0, n = entities.size(); i < n; i++) {
++                    final Entity raw = entities.get(i);
++                    if (!(raw instanceof AbstractMinecart entity) || entity == this.minecart) {
++                        continue;
++                    }
++                    if (!this.minecart.hasPassenger(entity) && entity.isPushable()) {
++                        // CraftBukkit start
++                        if (hasCollisionListeners) {
++                            org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
++                                (org.bukkit.entity.Vehicle) this.minecart.getBukkitEntity(), entity.getBukkitEntity()
++                            );
++                            if (!collisionEvent.callEvent()) continue;
++                        }
++                        // CraftBukkit end
++                        entity.push(this.minecart);
++                    }
+                 }
+             }
++        } finally {
++            entities.clear();
+         }
+ 
+         return false;
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 1ebb4f888933742547b644f19945d587085b4ea6..57bf84fab08dd11d11a0a6d5feb0c512976ae53d 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -281,8 +281,8 @@ public final class NaturalSpawner {
+             return 0;
+         }
+         final boolean allNearbyFastTraveling = travelDampingEnabled
+-            && dev.leafcraft.goldleaf.scheduler.SpawnPacingController.areAllNearbyPlayersFastTraveling(
+-                chunkPos.x(), chunkPos.z(), inRange, localPlayers, travelSpeedBps, travelSustainTicks
++            && dev.leafcraft.goldleaf.scheduler.SpawnPacingController.areAllNearbyPlayersFastTravelingCached(
++                level.getCurrentWorldData(), level.getGameTime(), chunkPos.x(), chunkPos.z(), inRange, localPlayers, travelSpeedBps, travelSustainTicks
+             );
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers =
+             (allowSpawnRangeFastPath && tracked != null)
+@@ -469,6 +469,50 @@ public final class NaturalSpawner {
+      * pre-filtering without calling {@code TickThread.isTickThreadFor}, {@code getCurrentWorldData()},
+      * {@code level.random}, or any Bukkit event.
+      */
++    // GoldLeaf start - palette-first Nether Bricks predicate and fortress chunk reference check (S-001)
++    private static final java.util.function.Predicate<BlockState> GOLDLEAF_IS_NETHER_BRICKS =
++        state -> state.is(Blocks.NETHER_BRICKS);
++
++    public static boolean goldleaf$chunkMayHaveFortress(
++        final @Nullable ChunkAccess chunk,
++        final @Nullable Structure fortress
++    ) {
++        return chunk != null
++            && fortress != null
++            && !chunk.getAllReferences().isEmpty()
++            && !chunk.getReferencesForStructure(fortress).isEmpty();
++    }
++
++    private static @Nullable Structure goldleaf$resolveFortressStructure(final StructureManager structureManager) {
++        final net.minecraft.core.RegistryAccess regAccess = structureManager.registryAccess();
++        if (regAccess == null) {
++            return null;
++        }
++        final net.minecraft.core.Registry<Structure> reg = regAccess.lookup(Registries.STRUCTURE).orElse(null);
++        return reg != null ? reg.getValue(BuiltinStructures.FORTRESS) : null;
++    }
++
++    private static boolean goldleaf$isNetherBricksAt(
++        final LevelChunk chunk,
++        final int x,
++        final int y,
++        final int z
++    ) {
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        if (sections != null) {
++            final int sectionIndex = chunk.getSectionIndex(y);
++            if (sectionIndex < 0 || sectionIndex >= sections.length) {
++                return false;
++            }
++            final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIndex];
++            if (section == null || section.hasOnlyAir() || !section.maybeHas(GOLDLEAF_IS_NETHER_BRICKS)) {
++                return false;
++            }
++        }
++        return chunk.getBlockState(x, y, z).is(Blocks.NETHER_BRICKS);
++    }
++    // GoldLeaf end - palette-first Nether Bricks predicate and fortress chunk reference check
++
+     public static void paper$collectSpawnProposalsReadOnly(
+         final ServerLevel level,
+         final io.papermc.paper.threadedregions.ThreadedRegionizer.@Nullable ThreadedRegion<io.papermc.paper.threadedregions.TickRegions.TickRegionData, io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData> owningRegion,
+@@ -495,10 +539,15 @@ public final class NaturalSpawner {
+         final net.minecraft.world.level.biome.BiomeManager biomeManager = level.getBiomeManager();
+         final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+         final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
++        final boolean fortressLookupKnown = structureManager.registryAccess() != null;
++        final @Nullable Structure fortressStructure =
++            fortressLookupKnown ? goldleaf$resolveFortressStructure(structureManager) : null;
+ 
+         for (int slot = startSlot; slot < endSlot; slot++) {
+             final LevelChunk chunk = slotChunks[slot];
+             final MobCategory mobCategory = slotCategories[slot];
++            final boolean startChunkMayHaveFortress = mobCategory == MobCategory.MONSTER
++                && (!fortressLookupKnown || goldleaf$chunkMayHaveFortress(chunk, fortressStructure));
+             final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers =
+                 slotSpawnRangePlayers[slot];
+             final net.minecraft.world.level.levelgen.LegacyRandomSource slotRandom =
+@@ -532,6 +581,7 @@ public final class NaturalSpawner {
+             int cachedNeighborZ = Integer.MIN_VALUE;
+             LevelChunk cachedNeighborChunk = null;
+             boolean cachedNeighborValid = false;
++            boolean cachedNeighborMayHaveFortress = false;
+             ArrayList<SpawnProposal> collected = null;
+             boolean deferred = false;
+ 
+@@ -583,6 +633,9 @@ public final class NaturalSpawner {
+                                 && (owningRegion == null || level.regioniser.getRegionAtUnsynchronised(cx, cz) == owningRegion)
+                                 && cachedNeighborChunk.getFullStatus().isOrAfter(net.minecraft.server.level.FullChunkStatus.ENTITY_TICKING)
+                                 && worldBorder.isWithinBounds(cx, cz);
++                            cachedNeighborMayHaveFortress = cachedNeighborValid
++                                && mobCategory == MobCategory.MONSTER
++                                && (!fortressLookupKnown || goldleaf$chunkMayHaveFortress(cachedNeighborChunk, fortressStructure));
+                         }
+                         if (!cachedNeighborValid) {
+                             continue;
+@@ -590,6 +643,8 @@ public final class NaturalSpawner {
+                         posChunk = cachedNeighborChunk;
+                     }
+ 
++                    final boolean posChunkMayHaveFortress =
++                        (posChunk == chunk) ? startChunkMayHaveFortress : cachedNeighborMayHaveFortress;
+                     boolean sampledThisStep = false;
+                     if (currentSpawnData == null) {
+                         if (mobCategory == MobCategory.WATER_AMBIENT) {
+@@ -598,9 +653,9 @@ public final class NaturalSpawner {
+                                 break;
+                             }
+                         }
+-                        if (mobCategory == MobCategory.MONSTER) {
++                        if (posChunkMayHaveFortress) {
+                             final int belowY = yStart - 1;
+-                            if (belowY >= minY && belowY < maxYExclusive && posChunk.getBlockState(x, belowY, z).is(Blocks.NETHER_BRICKS)) {
++                            if (belowY >= minY && belowY < maxYExclusive && goldleaf$isNetherBricksAt(posChunk, x, belowY, z)) {
+                                 deferred = true;
+                                 break groupLoop;
+                             }
+@@ -631,9 +686,9 @@ public final class NaturalSpawner {
+                             continue;
+                         }
+                         if (!sampledThisStep) {
+-                            if (mobCategory == MobCategory.MONSTER) {
++                            if (posChunkMayHaveFortress) {
+                                 final int belowY = yStart - 1;
+-                                if (belowY >= minY && belowY < maxYExclusive && posChunk.getBlockState(x, belowY, z).is(Blocks.NETHER_BRICKS)) {
++                                if (belowY >= minY && belowY < maxYExclusive && goldleaf$isNetherBricksAt(posChunk, x, belowY, z)) {
+                                     deferred = true;
+                                     break groupLoop;
+                                 }
+@@ -1356,20 +1411,30 @@ public final class NaturalSpawner {
+         final @Nullable ChunkAccess posChunk
+     ) {
+         if (category == MobCategory.MONSTER) {
++            final Structure fortress = goldleaf$resolveFortressStructure(structureManager);
++            if (fortress == null) {
++                return false;
++            }
+             final int belowY = pos.getY() - 1;
+-            final BlockState belowState;
++            final boolean belowIsNetherBricks;
+             if (posChunk != null
+                 && (pos.getX() >> 4) == posChunk.getPos().x()
+-                && (pos.getZ() >> 4) == posChunk.getPos().z()
+-                && !level.isOutsideBuildHeight(belowY)
+-                && !level.getCurrentWorldData().captureTreeGeneration) {
+-                belowState = posChunk.getBlockState(pos.getX(), belowY, pos.getZ());
++                && (pos.getZ() >> 4) == posChunk.getPos().z()) {
++                if (!goldleaf$chunkMayHaveFortress(posChunk, fortress)) {
++                    return false;
++                }
++                if (!level.isOutsideBuildHeight(belowY) && !level.getCurrentWorldData().captureTreeGeneration) {
++                    belowIsNetherBricks = (posChunk instanceof LevelChunk lc)
++                        ? goldleaf$isNetherBricksAt(lc, pos.getX(), belowY, pos.getZ())
++                        : posChunk.getBlockState(pos.getX(), belowY, pos.getZ()).is(Blocks.NETHER_BRICKS);
++                } else {
++                    belowIsNetherBricks = level.getBlockState(pos.below()).is(Blocks.NETHER_BRICKS);
++                }
+             } else {
+-                belowState = level.getBlockState(pos.below());
++                belowIsNetherBricks = level.getBlockState(pos.below()).is(Blocks.NETHER_BRICKS);
+             }
+-            if (belowState.is(Blocks.NETHER_BRICKS)) {
+-                Structure fortress = structureManager.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(BuiltinStructures.FORTRESS);
+-                return fortress != null && structureManager.getStructureAt(pos, fortress).isValid();
++            if (belowIsNetherBricks) {
++                return structureManager.getStructureAt(pos, fortress).isValid();
+             }
+         }
+         return false;
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 39afe0d402386c839e8f28acae1c6bba93d83e60..4f8ca0822bc6c037c50cac7a9fc93b938b2978ec 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -981,7 +981,8 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     @Override
+     public boolean isUnsaved() {
+         // Paper start - rewrite chunk system
+-        final long gameTime = this.level.getRedstoneGameTime(); // Folia - region threading
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level.getCurrentWorldData(); // Folia - region threading
++        final long gameTime = worldData != null ? worldData.getRedstoneGameTime() : this.level.getLevelData().getGameTime();
+         if (((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.blockTicks).moonrise$isDirty(gameTime)
+             || ((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.fluidTicks).moonrise$isDirty(gameTime)) {
+             return true;

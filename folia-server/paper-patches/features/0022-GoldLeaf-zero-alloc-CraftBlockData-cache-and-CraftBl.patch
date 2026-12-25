@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:45:53 -0600
+Subject: [PATCH] GoldLeaf: zero-alloc CraftBlockData cache and
+ CraftBlock.setType fast path
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index c94d26ac1cf2afa15f853383ea4b886c3cc8f55a..369ec8749d54b7972d85f86b0876302bebacf86f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -226,7 +226,11 @@ public class CraftBlock implements Block {
+     @Override
+     public void setType(Material type, boolean applyPhysics) {
+         Preconditions.checkArgument(type != null, "Material cannot be null");
+-        this.setBlockData(type.createBlockData(), applyPhysics);
++        // GoldLeaf start - resolve default BlockState directly without allocating/cloning CraftBlockData
++        final org.bukkit.block.BlockType blockType = type.asBlockType();
++        Preconditions.checkArgument(blockType != null, "Provided material must be a block");
++        this.setBlockState(org.bukkit.craftbukkit.block.CraftBlockType.bukkitToMinecraftNew(blockType).defaultBlockState(), applyPhysics);
++        // GoldLeaf end - resolve default BlockState directly without allocating/cloning CraftBlockData
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+index 67fb596173144fce9936f427983224bb72234aed..fd3c8aad28aeb4df3db803f70a3b4898842ae925 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+@@ -444,6 +444,7 @@ public class CraftBlockData implements BlockData {
+     }
+ 
+     private static final Map<String, CraftBlockData> ENCODER_CACHE = new ConcurrentHashMap<>();
++    private static final Map<BlockType, CraftBlockData> DEFAULT_DATA_CACHE = new ConcurrentHashMap<>(); // GoldLeaf - BlockType-keyed default BlockData cache
+ 
+     static {
+         // cache all the default states at startup, will not cache ones with the custom states inside of the
+@@ -453,6 +454,7 @@ public class CraftBlockData implements BlockData {
+ 
+     public static void reloadCache() {
+         ENCODER_CACHE.clear();
++        DEFAULT_DATA_CACHE.clear(); // GoldLeaf - BlockType-keyed default BlockData cache
+         Block.BLOCK_STATE_REGISTRY.forEach(state -> {
+             CraftBlockData data = state.asBlockData();
+             data.parsedStates = state.getValues().toList();
+@@ -461,17 +463,30 @@ public class CraftBlockData implements BlockData {
+     }
+ 
+     public static CraftBlockData fromString(@Nullable BlockType blockType, @Nullable String data) {
+-        StringBuilder serializedData = new StringBuilder();
+-        if (blockType != null) {
+-            serializedData.append(blockType.key().asString());
++        // GoldLeaf start - zero-StringBuilder BlockType fast path & lock-free ENCODER_CACHE.get() hit path
++        if (blockType != null && (data == null || data.isEmpty())) {
++            CraftBlockData cached = DEFAULT_DATA_CACHE.get(blockType);
++            if (cached == null) {
++                cached = DEFAULT_DATA_CACHE.computeIfAbsent(blockType, type -> {
++                    String key = type.key().asString();
++                    CraftBlockData existing = ENCODER_CACHE.get(key);
++                    return existing != null ? existing : ENCODER_CACHE.computeIfAbsent(key, CraftBlockData::parseData);
++                });
++            }
++            return (CraftBlockData) cached.clone();
+         }
+-
+-        if (data != null) {
+-            serializedData.append(data);
++        final String key;
++        if (blockType == null) {
++            key = data != null ? data : "";
++        } else {
++            key = blockType.key().asString() + data;
++        }
++        CraftBlockData cached = ENCODER_CACHE.get(key);
++        if (cached == null) {
++            cached = ENCODER_CACHE.computeIfAbsent(key, CraftBlockData::parseData);
+         }
+-
+-        CraftBlockData cached = ENCODER_CACHE.computeIfAbsent(serializedData.toString(), CraftBlockData::parseData);
+         return (CraftBlockData) cached.clone();
++        // GoldLeaf end - zero-StringBuilder BlockType fast path & lock-free ENCODER_CACHE.get() hit path
+     }
+ 
+     private static CraftBlockData parseData(String serializedData) {

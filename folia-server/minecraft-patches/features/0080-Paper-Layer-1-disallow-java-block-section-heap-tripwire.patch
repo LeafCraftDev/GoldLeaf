@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:52:00 -0600
+Subject: [PATCH] Paper-Layer-1: disallow Java block-section heap allocation/promotion tripwire
+
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 0f4270d69..d69318814 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -585,8 +585,31 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+             if (backing != null) {
+                 backing.set(lx, ly, lz, state);
++                if (!backing.isFeatureWorkingBacking() && backing.shouldPromoteToExclusiveFlatOffHeap()) {
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> promoted =
++                        backing.tryPromoteToExclusiveFlatOffHeap();
++                    if (promoted != null) {
++                        this.paper$directBacking = promoted;
++                        backing.onDetachedFromContainer();
++                    }
++                }
+             } else {
+-                this.getStates().set((ly << 8) | (lz << 4) | lx, state);
++                final BlockState uniform = this.paper$uniformState;
++                final BlockState current = uniform != null ? uniform : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++                if (current == state) {
++                    return;
++                }
++                final int pos12 = (ly << 8) | (lz << 4) | lx;
++                final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> offHeap =
++                    ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.tryAllocateOffHeapFlatFromUniform(
++                        current, state, pos12, this.paper$unpublishedProto
++                    );
++                if (offHeap != null) {
++                    this.paper$directBacking = offHeap;
++                    this.paper$uniformState = null;
++                } else {
++                    this.getStates().set(pos12, state);
++                }
+             }
+         }
+         this.goldleaf$lightOpacityHint = LIGHT_OPACITY_HINT_MIXED;
+@@ -794,6 +817,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this(containerFactory, null, null, 0);
+     }
+     public LevelChunkSection(final PalettedContainerFactory containerFactory, final net.minecraft.world.level.Level level, final net.minecraft.world.level.ChunkPos chunkPos, final int chunkSectionY) {
++        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++            "LevelChunkSection#<init>(eager-states)"
++        );
+         this.states = containerFactory.createForBlockStates(level, chunkPos, chunkSectionY);
+         // Paper end - Anti-Xray - Add parameters
+         this.biomes = containerFactory.createForBiomes();
+@@ -1204,6 +1230,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (s != null) {
+             return s;
+         }
++        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++            "LevelChunkSection#paper$materializeStates"
++        );
+         final PalettedContainerFactory factory = this.paper$lazyFactory;
+         if (factory != null) {
+             s = factory.createForBlockStates(this.paper$lazyLevel, this.paper$lazyPos, this.paper$lazySectionY);
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index b229c5777..6c132cacc 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -86,6 +86,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     // Paper start - Anti-Xray - Add preset values
+     private PalettedContainer(final Strategy<T> strategy, final Configuration dataConfiguration, final BitStorage storage, final Palette<T> palette,
+                               final List<T> values, final T defaultValue, final T @Nullable [] presetValues) {
++        // GoldLeaf start - fail-closed tripwire disallowing Java-heap 4,096-entry block section storage (goldleaf-ADR-040 / ADR-045, S-004)
++        if (storage instanceof SimpleBitStorage && strategy.entryCount() == 4096) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++                "PalettedContainer#<init>(SimpleBitStorage)"
++            );
++        }
++        // GoldLeaf end - fail-closed tripwire
+         this.presetValues = presetValues;
+         // Paper end - Anti-Xray - Add preset values
+         this.strategy = strategy;
+@@ -124,6 +131,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     private PalettedContainer(final PalettedContainer<T> source, final T @Nullable [] presetValues) { // Paper - Anti-Xray - Add preset values
++        // GoldLeaf start - fail-closed tripwire disallowing Java-heap 4,096-entry block section copy (goldleaf-ADR-040 / ADR-045, S-004)
++        if (source.data.storage instanceof SimpleBitStorage && source.strategy.entryCount() == 4096) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++                "PalettedContainer#copy(SimpleBitStorage)"
++            );
++        }
++        // GoldLeaf end - fail-closed tripwire
+         this.presetValues = presetValues; // Paper - Anti-Xray - Add preset values
+         this.strategy = source.strategy;
+         this.data = source.data.copy();
+@@ -148,6 +162,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+             return oldData;
+         }
+ 
++        if (dataConfiguration.bitsInMemory() > 0 && this.strategy.entryCount() == 4096) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++                "PalettedContainer#createOrReuseData(bits=" + dataConfiguration.bitsInMemory() + ")"
++            );
++        }
+         BitStorage storage = dataConfiguration.bitsInMemory() == 0
+             ? new ZeroBitStorage(this.strategy.entryCount())
+             : new SimpleBitStorage(dataConfiguration.bitsInMemory(), this.strategy.entryCount());
+@@ -216,6 +235,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         if (backing == null) {
+             return false;
+         }
++        if (this.strategy.entryCount() == 4096) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++                "PalettedContainer#paper$promoteColdBackingToMutable"
++            );
++        }
+         final PalettedContainer<T> materialized = new PalettedContainer<>(backing.uniformFallback(), this.strategy, this.presetValues);
+         backing.copyInto(materialized);
+         this.data = materialized.data;
+@@ -238,6 +262,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void paper$installLinear4Bit(final List<T> uniqueValues, final long[] raw4BitLongs) {
++        if (this.strategy.entryCount() == 4096) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed(
++                "PalettedContainer#paper$installLinear4Bit"
++            );
++        }
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
+         if (prev != null) {

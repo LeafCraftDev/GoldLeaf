@@ -1,0 +1,167 @@
+name: PR Review Queue Router
+
+# Fork-safe Stage 2 review router: consumes only JSON verdict artifacts from the
+# completed `Patch and Build` run (never checks out untrusted fork code under
+# write tokens). Routes PRs into review/triage labels so human reviewers filter
+# strictly to `label:ready-for-human-review`.
+on:
+  workflow_run:
+    workflows: ["Patch and Build"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  route-review-queue:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download PR gate summary artifact
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: pr-gate-summary
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: gate-artifacts
+
+      - name: Download PR intake report artifact
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: pr-intake-report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: gate-artifacts
+
+      - name: Apply review-queue labels and deterministic checklist comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          FALLBACK_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          repo = os.environ["REPO"]
+          conclusion = os.environ["RUN_CONCLUSION"]
+          run_url = os.environ["RUN_URL"]
+          art_dir = pathlib.Path("gate-artifacts")
+
+          summary = {}
+          if (art_dir / "pr-gate-summary.json").is_file():
+              summary = json.loads((art_dir / "pr-gate-summary.json").read_text(encoding="utf-8"))
+          intake = {}
+          if (art_dir / "pr-intake-report.json").is_file():
+              intake = json.loads((art_dir / "pr-intake-report.json").read_text(encoding="utf-8"))
+
+          pr_number = summary.get("pr_number") or os.environ.get("FALLBACK_PR_NUMBER")
+          if not pr_number:
+              print("No PR number associated with workflow_run; exiting cleanly.")
+              sys.exit(0)
+          pr_number = str(pr_number)
+
+          def gh(*args, check=False, input_text=None):
+              return subprocess.run(
+                  ["gh", *args],
+                  input=input_text,
+                  text=True,
+                  capture_output=True,
+                  check=check,
+              )
+
+          label_defs = {
+              "ready-for-human-review": ("0e8a16", "Passed Stage 0 intake and all heavy CI gates"),
+              "needs-ci-or-evidence": ("d93f0b", "Failed CI or missing Rule D-012 / Gate 1 evidence"),
+              "ai-assisted": ("1d76db", "AI-assisted PR routed through full automated verification"),
+              "needs-triage-automated": ("fbca04", "Automated-submission honeypot triggered; awaiting confirmation"),
+          }
+          for name, (color, desc) in label_defs.items():
+              gh("label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force")
+
+          route_tier = summary.get("route_tier") or intake.get("route_tier") or "standard"
+          ci_passed = conclusion == "success" and summary.get("overall", "PASS") == "PASS"
+
+          add_labels = []
+          remove_labels = []
+
+          if route_tier == "ai-assisted":
+              add_labels.append("ai-assisted")
+              remove_labels.append("needs-triage-automated")
+          elif route_tier == "honeypot-triage":
+              add_labels.append("needs-triage-automated")
+
+          if ci_passed and route_tier != "honeypot-triage":
+              add_labels.append("ready-for-human-review")
+              remove_labels.append("needs-ci-or-evidence")
+          else:
+              remove_labels.append("ready-for-human-review")
+              if not ci_passed:
+                  add_labels.append("needs-ci-or-evidence")
+              else:
+                  remove_labels.append("needs-ci-or-evidence")
+
+          for lbl in add_labels:
+              gh("pr", "edit", pr_number, "--repo", repo, "--add-label", lbl)
+          for lbl in remove_labels:
+              gh("pr", "edit", pr_number, "--repo", repo, "--remove-label", lbl)
+
+          marker = "<!-- pr-review-gate -->"
+          comments_res = gh("api", f"repos/{repo}/issues/{pr_number}/comments", "--paginate")
+          existing_id = None
+          if comments_res.returncode == 0 and comments_res.stdout.strip():
+              try:
+                  for c in json.loads(comments_res.stdout):
+                      if marker in (c.get("body") or ""):
+                          existing_id = c["id"]
+                          break
+              except json.JSONDecodeError:
+                  pass
+
+          if ci_passed and route_tier != "honeypot-triage":
+              if existing_id is not None:
+                  body = (
+                      f"{marker}\n"
+                      f"### PR Review Gate: Ready for Human Review\n\n"
+                      f"- All Stage 0 intake and Stage 1 CI gates passed ([run]({run_url})).\n"
+                      f"- Route tier: `{route_tier}`.\n"
+                  )
+                  gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}")
+              sys.exit(0)
+
+          lines = [marker, "### PR Review Gate: Held Out of Human Review Queue", ""]
+          if not ci_passed:
+              failed_jobs = summary.get("failed_jobs") or ["workflow failed"]
+              lines.append(f"- **Failed CI jobs:** {', '.join(f'`{j}`' for j in failed_jobs)} ([run]({run_url}))")
+          if route_tier == "honeypot-triage":
+              lines.append(
+                  "- **Automated-submission routing (`needs-triage-automated`):** An undisclosed template honeypot "
+                  "marker was triggered. AI-assisted PRs are **not** banned, but please confirm you reviewed the diff, "
+                  "ran the verification suite, and check the Tooling Disclosure box in the PR description."
+              )
+          findings = intake.get("findings") or []
+          if findings:
+              lines.append("")
+              lines.append("#### Stage 0 Intake Findings (`scripts/pr_intake_gate.py`)")
+              for item in findings:
+                  lines.append(f"- **`[{item['code']}]`** `{item['location']}` — {item['message']}")
+                  lines.append(f"  - *Clears when:* {item['clearing_condition']}")
+          lines.extend([
+              "",
+              "> Once all gates pass, CI automatically applies `ready-for-human-review`. "
+              "Maintainers/owners can override via labels `ci-intake-bypass` / `ci-heavy-bypass` or owner `[skip-intake]` / `[skip-heavy-ci]`.",
+          ])
+          body = "\n".join(lines) + "\n"
+
+          if existing_id is not None:
+              gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}")
+          else:
+              gh("pr", "comment", pr_number, "--repo", repo, "--body", body)
+          PY

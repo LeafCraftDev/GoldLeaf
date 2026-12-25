@@ -12373,7 +12373,7 @@ index 032af705f18c72daa94d6b9afd6bce991d0aa090..603e2937eb1634466d2d91792dc7ed3c
  
      private static long currentLagCompensationTick() {
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d8e6b7043 100644
+index 4c531debbc411f0301eb3053f6f919ea1ce16e68..f77135f75888244b164d6bb2449d0445f6e2798e 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
 @@ -212,7 +212,7 @@ import org.slf4j.Logger;
@@ -12595,7 +12595,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
              } else {
                  this.setCamera(this);
              }
-@@ -906,9 +1070,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -901,9 +1065,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                  this.oldLevel = this.experienceLevel;
              }
  
@@ -12606,7 +12606,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
              // CraftBukkit end
          } catch (Throwable t) {
              CrashReport report = CrashReport.forThrowable(t, "Ticking player");
-@@ -1535,8 +1697,326 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1536,8 +1698,326 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          }
      }
  
@@ -12933,7 +12933,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
          if (this.isSleeping()) return null; // CraftBukkit - SPIGOT-3154
          if (this.isRemoved()) {
              return null;
-@@ -2599,7 +3079,30 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2600,7 +3080,30 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          return this.camera == null ? this : this.camera;
      }
  
@@ -12964,7 +12964,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
          Entity oldCamera = this.getCamera();
          this.camera = newCamera == null ? this : newCamera;
          if (oldCamera != this.camera) {
-@@ -2618,16 +3121,19 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2619,16 +3122,19 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                  }
              }
              // Paper end - Add PlayerStartSpectatingEntityEvent and PlayerStopSpectatingEntity
@@ -12991,7 +12991,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
          }
      }
  
-@@ -2753,7 +3259,6 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2754,7 +3260,6 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                  this.awardStat(Stats.DROP);
              }
          }
@@ -12999,7 +12999,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
          return entity;
      }
  
-@@ -2963,11 +3468,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2964,11 +3469,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
  
      public void registerEnderPearl(final ThrownEnderpearl enderPearl) {
@@ -13013,7 +13013,7 @@ index 3858cc2c5a6af580696525b0d4d57afbd7c31daf..90abffb1a137ad1438fb0cb461e5bf5d
      }
  
      public Set<ThrownEnderpearl> getEnderPearls() {
-@@ -3169,7 +3674,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -3170,7 +3675,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          this.experienceLevel = this.newLevel;
          this.totalExperience = this.newTotalExp;
          this.experienceProgress = 0;
@@ -16813,10 +16813,10 @@ index 625996a7e1c6ec51312d25d7a94a08caccba32de..c34b1157f5fc0dd2630b2cfdb62dc072
              return true;
          }
 diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
-index 61609199068ac89ee4fcb9890fa75c720b6c0408..325ab14130d838be8bd96f272b689162feb3af28 100644
+index 49c63e883dca648a4ad6329b37da02b1aeeb95ac..e45f6e8ccffff9b51d2c1ce8eb2f88b981b8f40d 100644
 --- a/net/minecraft/world/entity/player/Player.java
 +++ b/net/minecraft/world/entity/player/Player.java
-@@ -1423,6 +1423,14 @@ public abstract class Player extends Avatar implements ContainerUser {
+@@ -1432,6 +1432,14 @@ public abstract class Player extends Avatar implements ContainerUser {
          return this.isLocalPlayer();
      }
  
@@ -19971,10 +19971,10 @@ index 6b3ce2ded53a7ea46cf7f0cb49043a022f6d9ee7..3a6e7e7906cdfae1b29d9c6f5c1c976a
          return id;
      }
 diff --git a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
-index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515beb0e2c3 100644
+index 0361521b51191fcc6b74a334bd3b7b1a309b89fd..108f59c20dea7e88a26e84ab99147b37f4039119 100644
 --- a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
 +++ b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
-@@ -178,7 +178,7 @@ public class MapItemSavedData extends SavedData {
+@@ -183,7 +183,7 @@ public class MapItemSavedData extends SavedData {
          return new MapItemSavedData(0, 0, scale, false, false, isLocked, dimension);
      }
  
@@ -19983,7 +19983,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          MapItemSavedData result = new MapItemSavedData(
              this.centerX, this.centerZ, this.scale, this.trackingPosition, this.unlimitedTracking, true, this.dimension
          );
-@@ -201,7 +201,7 @@ public class MapItemSavedData extends SavedData {
+@@ -206,7 +206,7 @@ public class MapItemSavedData extends SavedData {
          return result;
      }
  
@@ -19992,7 +19992,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          return createFresh(this.centerX, this.centerZ, (byte)Mth.clamp(this.scale + 1, 0, 4), this.trackingPosition, this.unlimitedTracking, this.dimension);
      }
  
-@@ -211,7 +211,8 @@ public class MapItemSavedData extends SavedData {
+@@ -216,7 +216,8 @@ public class MapItemSavedData extends SavedData {
      }
  
      // Paper start - Rework map holder tracking - frames use tickFrame; only update the ticking player, the map is in their inventory since it is ticked from there
@@ -20002,7 +20002,17 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          final MapItemSavedData.HoldingPlayer holdingPlayer = this.getOrCreateHolder(tickingPlayer);
          if (!holdingPlayer.inInventory) {
              holdingPlayer.inInventory = true;
-@@ -237,7 +238,8 @@ public class MapItemSavedData extends SavedData {
+@@ -247,7 +248,8 @@ public class MapItemSavedData extends SavedData {
+     // Called for a map on the player's cursor, which is not ticked, after their inventory and equipment were ticked.
+     // Like vanilla, the player's marker is not shown while the map is only on the cursor, but a carrier stays
+     // subscribed so that moving the map with the cursor does not resend it.
+-    public void tickOnCursor(final Player player) {
++    public synchronized void tickOnCursor(final Player player) { // Folia - make map data thread-safe
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(player, "Ticking map player on cursor in incorrect region"); // Folia - region threading
+         final MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
+         if (holdingPlayer == null || !holdingPlayer.inInventory || holdingPlayer.inventoryTicked) {
+             // not carried, or a copy in the inventory was ticked and updated the marker
+@@ -260,7 +262,8 @@ public class MapItemSavedData extends SavedData {
      }
  
      // Frame logic split from tickCarriedBy, runs once per frame instead of once per viewer
@@ -20012,7 +20022,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          final Level level = placedInFrame.level();
          if (this.trackingPosition) {
          // Paper end - Rework map holder tracking
-@@ -315,7 +317,8 @@ public class MapItemSavedData extends SavedData {
+@@ -339,7 +342,8 @@ public class MapItemSavedData extends SavedData {
  
      // Called for each of the player's inventoryMaps after their inventory and equipment were ticked:
      // the map has left their inventory if it was not ticked since the last check. Returns whether it is still in their inventory.
@@ -20022,7 +20032,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          final MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
          if (holdingPlayer == null || !holdingPlayer.inInventory) {
              return false;
-@@ -328,11 +331,13 @@ public class MapItemSavedData extends SavedData {
+@@ -352,11 +356,13 @@ public class MapItemSavedData extends SavedData {
          return false;
      }
  
@@ -20038,7 +20048,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          final MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
          if (holdingPlayer != null && holdingPlayer.viewedFrames.remove(frameId)) {
              this.removeHolderIfUnused(holdingPlayer);
-@@ -340,7 +345,8 @@ public class MapItemSavedData extends SavedData {
+@@ -364,7 +370,8 @@ public class MapItemSavedData extends SavedData {
      }
  
      // Called when the player is removed from the world
@@ -20048,7 +20058,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          final MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.remove(player);
          player.subscribedMaps.remove(this);
          player.inventoryMaps.remove(this);
-@@ -353,7 +359,7 @@ public class MapItemSavedData extends SavedData {
+@@ -377,7 +384,7 @@ public class MapItemSavedData extends SavedData {
      }
  
      // Players wearing map invisibility equipment are hidden from every viewer but themselves
@@ -20057,7 +20067,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          return !decorationKey.equals(viewerName) && this.hiddenPlayerMarkers.contains(decorationKey);
      }
      // Paper end - Rework map holder tracking
-@@ -490,7 +496,7 @@ public class MapItemSavedData extends SavedData {
+@@ -514,7 +521,7 @@ public class MapItemSavedData extends SavedData {
          }
      }
  
@@ -20066,7 +20076,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
          return holdingPlayer == null ? null : holdingPlayer.nextUpdatePacket(id);
      }
-@@ -499,16 +505,17 @@ public class MapItemSavedData extends SavedData {
+@@ -523,16 +530,17 @@ public class MapItemSavedData extends SavedData {
      // Paper start - Fix unnecessary map data saves
          this.setColorsDirty(x, y, true);
      }
@@ -20087,7 +20097,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          this.carriedBy.forEach(MapItemSavedData.HoldingPlayer::markDecorationsDirty);
      }
  
-@@ -517,7 +524,7 @@ public class MapItemSavedData extends SavedData {
+@@ -541,7 +549,7 @@ public class MapItemSavedData extends SavedData {
          throw new UnsupportedOperationException("Holders are managed by inventory ticking and item frame tracking"); // Paper - Rework map holder tracking
      }
  
@@ -20096,7 +20106,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          double xPos = pos.getX() + 0.5;
          double zPos = pos.getZ() + 0.5;
          int scale = 1 << this.scale;
-@@ -525,7 +532,7 @@ public class MapItemSavedData extends SavedData {
+@@ -549,7 +557,7 @@ public class MapItemSavedData extends SavedData {
          double yd = (zPos - this.centerZ) / scale;
          int halfSize = 63;
          if (xd >= -63.0 && yd >= -63.0 && xd <= 63.0 && yd <= 63.0) {
@@ -20105,7 +20115,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
              if (banner == null) {
                  return false;
              }
-@@ -547,7 +554,7 @@ public class MapItemSavedData extends SavedData {
+@@ -571,7 +579,7 @@ public class MapItemSavedData extends SavedData {
          return false;
      }
  
@@ -20114,7 +20124,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          Iterator<MapBanner> iterator = this.bannerMarkers.values().iterator();
  
          while (iterator.hasNext()) {
-@@ -567,13 +574,13 @@ public class MapItemSavedData extends SavedData {
+@@ -591,13 +599,13 @@ public class MapItemSavedData extends SavedData {
          return this.bannerMarkers.values();
      }
  
@@ -20130,7 +20140,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          byte oldColor = this.colors[x + y * 128];
          if (oldColor != newColor) {
              this.setColor(x, y, newColor);
-@@ -583,12 +590,12 @@ public class MapItemSavedData extends SavedData {
+@@ -607,12 +615,12 @@ public class MapItemSavedData extends SavedData {
          }
      }
  
@@ -20145,7 +20155,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          this.decorations.clear();
          this.trackedDecorationCount = 0;
  
-@@ -605,7 +612,7 @@ public class MapItemSavedData extends SavedData {
+@@ -629,7 +637,7 @@ public class MapItemSavedData extends SavedData {
          return this.decorations.values();
      }
  
@@ -20154,7 +20164,7 @@ index b3ea13a6ae4496645c52e8c88ef3faa2e966cbc4..46b879e443ab68a13ed036c48a69c515
          return this.trackedDecorationCount > limit;
      }
  
-@@ -766,11 +773,13 @@ public class MapItemSavedData extends SavedData {
+@@ -815,11 +823,13 @@ public class MapItemSavedData extends SavedData {
          }
  
          public void applyToMap(final MapItemSavedData map) {

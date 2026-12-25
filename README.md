@@ -1,239 +1,130 @@
-[![Version](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fartifactory.papermc.io%2Fartifactory%2Funiverse%2Fdev%2Ffolia%2Ffolia-api%2Fmaven-metadata.xml&strategy=highestVersion&filter=26.3.*&label=version&color=%23344ceb
-)](https://papermc.io/downloads/folia)
-[![Folia Build Status](https://img.shields.io/github/actions/workflow/status/PaperMC/Folia/release-26.3.yaml?branch=ver/26.3.x)](https://github.com/PaperMC/Folia/actions)
-[![Discord](https://img.shields.io/discord/289587909051416579.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/papermc)
-===========
-
-<div align=center>
-    <img src="./folia.png" alt="folia logo">
-    <br /><br />
-    <p>Fork of <a href="https://github.com/PaperMC/Paper">Paper</a> which adds regionised multithreading to the dedicated server.</p>
+<div align="center">
+  <img src="./docs/assets/GoldLeaf_icon.svg" alt="GoldLeaf Emblem" width="112" height="112">
+  <h1>GoldLeaf</h1>
+  <p>A multithreaded Minecraft <code>26.3+</code> (Java 25) server built on <a href="https://github.com/PaperMC/Paper">Paper</a> and <a href="https://github.com/PaperMC/Folia">Folia</a> that runs standard Paper and Folia plugins on multiple CPU cores while keeping Paper and Folia gameplay defaults intact.</p>
+  <p>
+    <a href="https://leafcraft.net/mc/goldleaf/">Website</a> &middot;
+    <a href="https://docs.leafcraft.net/goldleaf/">Docs</a> &middot;
+    <a href="https://github.com/LeafCraftDev/GoldLeaf/releases">Releases</a> &middot;
+    <a href="./docs/OVERVIEW.md">Overview</a> &middot;
+    <a href="./docs/COMPATIBILITY.md">Plugin Compatibility</a> &middot;
+    <a href="./docs/COMPATIBILITY_MATRIX.md">Tested Plugins</a> &middot;
+    <a href="./docs/OPERATORS_GUIDE.md">Operator Guide</a> &middot;
+    <a href="./docs/testing/SCORECARD.md">Benchmarks</a> &middot;
+    <a href="./docs/plugins/README.md">Plugin API</a> &middot;
+    <a href="./docs/BUILDING.md">Building</a> &middot;
+    <a href="./docs/ROADMAP.md">Roadmap</a>
+  </p>
 </div>
 
-## Overview
+---
 
-Folia groups nearby loaded chunks to form an "independent region."
-See [the PaperMC documentation](https://docs.papermc.io/folia/reference/region-logic) for exact details on how Folia
-will group nearby chunks.
-Each independent region has its own tick loop, which is ticked at the
-regular Minecraft tickrate (20TPS). The tick loops are executed
-on a thread pool in parallel. There is no main thread anymore, 
-as each region effectively has its own "main thread" that executes
-the entire tick loop.
+## Summary
 
-For a server with many spread out players, Folia will create many
-spread out regions and tick them all in parallel on a configurable sized
-threadpool. Thus, Folia should scale well for servers like this.
+GoldLeaf uses Folia's region-threaded core to spread a Minecraft world across CPU cores while loading standard Bukkit, Paper, and Folia plugins under one server JAR.
 
-Folia is also its own project, this will not be merged into Paper
-for the foreseeable future. 
+- **Runs Paper and Folia plugins together:** Native Folia plugins run directly on region threads; standard Paper and Bukkit plugins run through GoldLeaf's region router by default ([tested plugins](./docs/COMPATIBILITY_MATRIX.md)).
+- **Scales on standard 4-8+ core hardware:** Sizes region tick threads from the host core count automatically (stock Folia defaults to 1 tick thread on `<= 8` cores).
+- **Leaves existing worlds untouched:** Existing `.mca` worlds are detected and kept in `.mca` format. New worlds use `.lca` (`-53.5%` disk size and `-47.6%` tight-heap RAM vs. stock Folia in benchmarks) and convert back to standard `.mca` via `--goldleaf-migrate`.
+- **Keeps vanilla and Paper gameplay defaults:** Ships no bundled gameplay tweak toggles and no default mob, hopper, or redstone throttling, and restores region-safe vanilla commands, command blocks, and datapack `/function` execution that stock Folia disables.
+- **Faster world generation and restarts:** Includes native CPU world generation (`463.6 cps` vs. `297.4 cps` on tuned CanvasMC `26.3` in Chunky 10k), warm restart caching (`~2.3 s` vs. `~6.8 s`), and region-aware `/spark` profiling.
+- **High-density scaling & optional `goldleaf-net` wire codec (`goldleaf-ADR-061..063`):** Holds `1,200` players at `20.00 TPS` on `8c/16t` (`8 GiB` RAM, `0` Full GCs) and `2,400` healthy / `3,000` sustained players on `24c/48t` (`24 GiB` RAM); with the optional `31 KiB` MIT [`goldleaf-net`](./goldleaf-net/README.md) Fabric/NeoForge client mod (`goldleaf:ent_v4`), entity and waypoint wire traffic drops `3.35x-6.25x` (`3,000` dispersed survival players with `450` flying explorers fit under `780 Mbps` / `1 Gbps` uplink) and predictive per-client QoS reallocates freed budget to faster chunk streaming.
 
-A more detailed but abstract overview: [Project overview](https://docs.papermc.io/folia/reference/overview).
+---
 
-## FAQ
+## Running GoldLeaf
 
-### What server types can benefit from Folia?
-Server types that naturally spread players out, 
-like skyblock or SMP, will benefit the most from Folia. The server
-should have a sizeable player count, too.
+Requires **Java 25** (OpenJDK 25) and Minecraft **`26.3+`**. Download `goldleaf-26.3-<build>.jar` from [Releases](https://github.com/LeafCraftDev/GoldLeaf/releases) and start the server:
 
-### What hardware will Folia run best on?
-Ideally, at least 16 _cores_ (not threads).
-
-### How to best configure Folia?
-First, it is recommended that the world is pre-generated so that the number
-of chunk system worker threads required is reduced greatly.
-
-The following is a _very rough_ estimation based off of the testing
-done before Folia was released on the test server we ran that
-had ~330 players peak. So, it is not exact and will require further tuning - 
-just take it as a starting point.
-
-The total number of cores on the machine available should be 
-taken into account. Then, allocate threads for: 
-- netty IO :~4 per 200-300 players
-- chunk system io threads: ~3 per 200-300 players
-- chunk system workers if pre-generated, ~2 per 200-300 players
-- There is no best guess for chunk system workers if not pre-generated, as
-  on the test server we ran we gave 16 threads but chunk generation was still
-  slow at ~300 players.
-- GC Settings: ???? But, GC settings _do_ allocate concurrent threads, and you need
-  to know exactly how many. This is typically through the `-XX:ConcGCThreads=n` flag. Do not
-  confuse this flag with `-XX:ParallelGCThreads=n`, as parallel GC threads only run when
-  the application is paused by GC and as such should not be taken into account.
-
-After all of that allocation, the remaining cores on the system until 80%
-allocation (total threads allocated < 80% of cpus available) can be
-allocated to tickthreads (under global config, threaded-regions.threads). 
-
-The reason you should not allocate more than 80% of the cores is due to the
-fact that plugins or even the server may make use of additional threads 
-that you cannot configure or even predict.
-
-Additionally, the above is all a rough guess based on player count, but
-it is very likely that the thread allocation will not be ideal, and you 
-will need to tune it based on usage of the threads that you end up seeing.
-
-## Plugin compatibility
-
-There is no more main thread. I expect _every_ single plugin
-that exists to require _some_ level of modification to function
-in Folia. Additionally, multithreading of _any kind_ introduces
-possible race conditions in plugin held data - so, there are bound
-to be changes that need to be made.
-
-So, have your expectations for compatibility at 0.
-
-## API plans
-
-Currently, there is a lot of API that relies on the main thread. 
-I expect basically zero plugins that are compatible with Paper to 
-be compatible with Folia. However, there are plans to add API that 
-would allow Folia plugins to be compatible with Paper.
-
-For example, the Bukkit Scheduler. The Bukkit Scheduler inherently
-relies on a single main thread. Folia's RegionScheduler and Folia's
-EntityScheduler allow scheduling of tasks to the "next tick" of whatever
-region "owns" either a location or an entity. These could be implemented
-on regular Paper, except they schedule to the main thread - in both cases,
-the execution of the task will occur on the thread that "owns" the
-location or entity. This concept applies in general, as the current Paper
-(single threaded) can be viewed as one giant "region" that encompasses
-all chunks in all worlds. 
-
-It is not yet decided whether to add this API to Paper itself directly
-or to Paperlib.
-
-### The new rules
-
-First, Folia breaks many plugins. To aid users in figuring out which
-plugins work, only plugins that have been explicitly marked by the
-author(s) to work with Folia will be loaded. By placing
-"folia-supported: true" into the plugin's plugin.yml, plugin authors
-can mark their plugin as compatible with regionised multithreading.
-
-The other important rule is that the regions tick in _parallel_, and not 
-_concurrently_. They do not share data, they do not expect to share data,
-and sharing of data _will_ cause data corruption. 
-Code that is running in one region under no circumstance can 
-be accessing or modifying data that is in another region. Just 
-because multithreading is in the name, it doesn't mean that everything 
-is now thread-safe. In fact, there are only a _few_ things that were 
-made thread-safe to make this happen. As time goes on, the number 
-of thread context checks will only grow, even _if_ it comes at a 
-performance penalty - _nobody_ is going to use or develop for a 
-server platform that is buggy as hell, and the only way to 
-prevent and find these bugs is to make bad accesses fail _hard_ at the 
-source of the bad access.
-
-This means that Folia compatible plugins need to take advantage of 
-API like the RegionScheduler and the EntityScheduler to ensure 
-their code is running on the correct thread context.
-
-In general, it is safe to assume that a region owns chunk data
-in an approximate 8 chunks from the source of an event (i.e. player
-breaks block, can probably access 8 chunks around that block). But,
-this is not guaranteed - plugins should take advantage of upcoming
-thread-check API to ensure correct behavior.
-
-The only guarantee of thread-safety comes from the fact that a
-single region owns data in certain chunks - and if that region is
-ticking, then it has full access to that data. This data is 
-specifically entity/chunk/poi data, and is entirely unrelated
-to **ANY** plugin data.
-
-Normal multithreading rules apply to data that plugins store/access
-their own data or another plugin's - events/commands/etc. are called 
-in _parallel_ because regions are ticking in _parallel_ (we CANNOT 
-call them in a synchronous fashion, as this opens up deadlock issues 
-and would handicap performance). There are no easy ways out of this, 
-it depends solely on what data is being accessed. Sometimes a 
-concurrent collection (like ConcurrentHashMap) is enough, and often a 
-concurrent collection used carelessly will only _hide_ threading 
-issues, which then become near impossible to debug.
-
-### Current API additions
-
-To properly understand API additions, please read
-[Project overview](https://docs.papermc.io/folia/reference/overview).
-
-- RegionScheduler, AsyncScheduler, GlobalRegionScheduler, and EntityScheduler 
-  acting as a replacement for  the BukkitScheduler.
-  The entity scheduler is retrieved via Entity#getScheduler, and the
-  rest of the schedulers can be retrieved from the Bukkit/Server classes.
-- Bukkit#isOwnedByCurrentRegion to test if the current ticking region
-  owns positions/entities
-
-### Thread contexts for API
-
-To properly understand API additions, please read
-[Project overview](https://docs.papermc.io/folia/reference/overview).
-
-General rules of thumb:
-
-1. Commands for entities/players are called on the region which owns
-the entity/player. Console commands are executed on the global region.
-
-2. Events involving a single entity (i.e player breaks/places block) are
-called on the region owning entity. Events involving actions on an entity
-(such as entity damage) are invoked on the region owning the target entity.
-
-3. The async modifier for events is deprecated - all events
-fired from regions or the global region are considered _synchronous_, 
-even though there is no main thread anymore. 
-
-### Current broken API
-
-- Most API that interacts with portals / respawning players / some
-  player login API is broken.
-- ALL scoreboard API is considered broken (this is global state that
-  I've not figured out how to properly implement yet)
-- World loading/unloading
-- Entity#teleport. This will NEVER UNDER ANY CIRCUMSTANCE come back, 
-  use teleportAsync
-- Could be more
-
-### Planned API additions
-
-- Proper asynchronous events. This would allow the result of an event
-  to be completed later, on a different thread context. This is required
-  to implement some things like spawn position select, as asynchronous
-  chunk loads are required when accessing chunk data out-of-region.
-- World loading/unloading
-- More to come here
-
-### Planned API changes
-
-- Super aggressive thread checks across the board. This is absolutely
-  required to prevent plugin devs from shipping code that may randomly
-  break random parts of the server in entirely _undiagnosable_ manners.
-- More to come here
-
-### Maven information
-* Maven Repo (for folia-api):
-```xml
-<repository>
-    <id>papermc</id>
-    <url>https://repo.papermc.io/repository/maven-public/</url>
-</repository>
+```bash
+java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar goldleaf-26.3-<build>.jar --nogui
 ```
-* Artifact Information:
-```xml
-<dependency>
-    <groupId>dev.folia</groupId>
-    <artifactId>folia-api</artifactId>
-    <version>[26.3.build,)</version>
-    <scope>provided</scope>
-</dependency>
- ```
 
+Container images (`ghcr.io/leafcraftdev/goldleaf:26.3`) and Pterodactyl/Pelican eggs (`packaging/egg-goldleaf.json`) are documented in [`packaging/README.md`](./packaging/README.md).
 
-## License
-The PATCHES-LICENSE file describes the license for api & server patches,
-found in `./patches` and its subdirectories except when noted otherwise.
+### Optional Pre-Launch Tools
 
-The fork is based off of PaperMC's fork example found [here](https://github.com/PaperMC/paperweight-examples).
-As such, it contains modifications to it in this project, please see the repository for license information
-of modified files.
+- **Check plugins before booting:** Scan a `plugins/` folder offline without starting the server or writing world files:
+  ```bash
+  java -jar goldleaf-26.3-<build>.jar --audit-plugins ./plugins
+  ```
+- **Export an `.lca` world back to vanilla `.mca`:** Convert with chunk-by-chunk SHA-256 verification (or set `storage.format: mca` in `config/goldleaf.yml` to create new worlds in `.mca`):
+  ```bash
+  java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate --from lca --to mca --world ./world --output ./world-mca --verify
+  ```
 
-[![CI powered by namespace badge](https://papermc.io/assets/misc/namespace-oss-badge.svg?project=folia)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=papermc)
+---
+
+## Server Comparison
+
+| Server | Threading | Plugins | World Storage | Worldgen & Scale | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Paper** | Single thread | Bukkit / Paper | `.mca` | Java CPU, 1 server | One heavy area slows the entire server |
+| **Purpur / LeafMC** | Single thread | Bukkit / Paper | `.mca` / opt-in `.linear` | Java CPU, 1 server | Bundles gameplay toggles and throttling options |
+| **Stock Folia** | Multi-thread (`16+` cores) | Folia-native only | `.mca` | Java CPU, 1 server | Rejects Paper plugins; `<= 8` cores uses 1 thread |
+| **CanvasMC (`26.3`)** | Multi-thread | Folia / Canvas-native | `.mca` | Java CPU, 1 server | Rejects non-Folia Paper plugins |
+| **Rust servers** *(Pumpkin, FerrumC)* | Multi-thread | None (no Bukkit/Paper) | Custom | Native CPU, 1 server | Partial vanilla/redstone/anti-cheat parity; low idle RAM |
+| **GoldLeaf (`v26.3-beta.1`)** | Multi-thread (`4+` cores) | Folia + Paper | `.lca` (`.mca` untouched) | Native CPU + optional GPU & multi-server | MC `26.3+` / Java 25; blocks unsafe NMS plugins; beta track |
+
+Full hardware tiers and benchmark methodology: [`docs/OVERVIEW.md`](./docs/OVERVIEW.md) · [`docs/testing/SCORECARD.md`](./docs/testing/SCORECARD.md).
+
+---
+
+## Compatibility & Current Limits
+
+- **Blocked internal-access plugins:** Plugins that mutate private Minecraft internals via `Unsafe`/NMS reflection or write directly to `region/*.mca` fail closed at load time to protect world and region state. Use standard `WorldEdit` instead of `FAWE`, Folia-native `PacketEvents` instead of legacy `ProtocolLib`, Bukkit `ChunkGenerator` or datapacks instead of `Iris`, and `BlueMap 5` with `bluemap-lca-addon` (or `LeafMap`/`Pl3xMap`) instead of `squaremap`. See [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) and [`docs/COMPATIBILITY_MATRIX.md`](./docs/COMPATIBILITY_MATRIX.md).
+- **Platform support (`v26.3-beta.1`):** Runs on OpenJDK 25 with Linux `x86_64` as the primary verified target, plus tested `linux-aarch64`, `windows-x86_64`, and OpenCL/Vulkan GPU offload support (broader physical hardware validation is tracked in `GLF-12`). Multi-node sharding (`sharding.enabled: false`) is experimental. Keep world backups during beta.
+
+---
+
+## Built-In History, Optional Subsystems & Companion Projects
+
+- **Built-in world history & rollback:** 4D point-in-time snapshots (`.lcp`) are always active as part of GoldLeaf's storage layer, and causal action rollback (`/goldleaf history`) is enabled by default (`history.actions.enabled: true` in `config/goldleaf.yml`; retention and caps live in `config/goldleaf-history.yml`, see [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md)).
+
+Optional subsystems below are disabled by default in `config/goldleaf.yml` (see [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md)):
+
+- **GPU offload:** OpenCL and Vulkan worldgen and packet offload on GPU-equipped hosts.
+- **Technical SMP client protocols:** Region-safe responders for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `XaeroMap`, and `/bot` fake players.
+- **Idle hibernation:** Suspend idle servers and wake on player join ([`packaging/README.md`](./packaging/README.md)).
+- **Companion projects:** `Quicksilver` (Velocity fork for multi-node world sharding, AES-NI encryption, and pooled Mojang auth), `goldleaf-net` (MIT universal Fabric and NeoForge client mod for `goldleaf:ent_v4` zero-decompression entity/waypoint waves, `goldleaf-ADR-063`), `goldleaf-lod-client` (Fabric `26.3` client mod for Voxy and Distant Horizons), `bluemap-lca-addon` (BlueMap 5 addon), and `api/anvil-api` (MIT-licensed Java 17 `.lca`/`.mca` library).
+
+---
+
+## Verification, Fallback Flags & Building
+
+- **Release verification:** Official releases build native C11 libraries in public GitHub Actions CI with SLSA provenance and CycloneDX SBOMs (`gh attestation verify goldleaf-26.3-<build>.jar -R LeafCraftDev/GoldLeaf`; details in [`SECURITY.md`](./SECURITY.md)).
+- **Fallback flags:** Pass `-Dgoldleaf.native.disable=true` to run pure Java without native libraries, or `-Dgoldleaf.locality.strict=true` to enforce stock-Folia thread checks on staging.
+- **Build from source** (OpenJDK 25; details in [`docs/BUILDING.md`](./docs/BUILDING.md)):
+  ```bash
+  ./gradlew applyAllPatches
+  ./gradlew :folia-server:createPaperclipJar
+  ```
+
+---
+
+## Documentation
+
+| Doc | Contents |
+| :--- | :--- |
+| [`docs/OVERVIEW.md`](./docs/OVERVIEW.md) | Engine architecture, hardware tiers, and cross-fork comparison |
+| [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) | Plugin compatibility rules, alternatives, public data-access APIs, and `DEVIATION_*` codes |
+| [`docs/COMPATIBILITY_MATRIX.md`](./docs/COMPATIBILITY_MATRIX.md) | Version-pinned plugin test results |
+| [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md) | `config/goldleaf.yml` reference, `--audit-plugins`, `--goldleaf-migrate`, and `/goldleaf history` |
+| [`docs/testing/SCORECARD.md`](./docs/testing/SCORECARD.md) | Reproducible benchmarks, CanvasMC head-to-head, scaling curves, and parity gates |
+| [`docs/plugins/README.md`](./docs/plugins/README.md) | Plugin developer APIs (`PaperChunkDataReadSpi`, `PaperBulkBlockEditSpi`, `WorldHistoryService`) |
+| [`docs/PLUGIN_SECURITY_CATALOG.md`](./docs/PLUGIN_SECURITY_CATALOG.md) | Opt-in `--audit-plugins --security` CWE and backdoor checks |
+| [`docs/BUILDING.md`](./docs/BUILDING.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Source build workflow and release exit criteria |
+| [`docs/SUPPORT_POLICY.md`](./docs/SUPPORT_POLICY.md) · [`docs/AI_USAGE_POLICY.md`](./docs/AI_USAGE_POLICY.md) · [`SECURITY.md`](./SECURITY.md) | Version lifecycle, `26.4` rebase plan, AI contribution policy, and vulnerability reporting |
+| [`docs/adr/README.md`](./docs/adr/README.md) · [`docs/DEFINITIONS.md`](./docs/DEFINITIONS.md) | Architecture Decision Records (`001`-`063`) and canonical definitions |
+| [`packaging/README.md`](./packaging/README.md) · [`goldleaf-net/README.md`](./goldleaf-net/README.md) · [`goldleaf-lod-client/README.md`](./goldleaf-lod-client/README.md) | OCI containers, Pterodactyl/Pelican egg, hibernation, `goldleaf-net` wire client, and Fabric LOD client |
+
+---
+
+## Upstream & Licensing
+
+Built on [**PaperMC/Paper**](https://github.com/PaperMC/Paper), [**PaperMC/Folia**](https://github.com/PaperMC/Folia), and [**Tuinity/Moonrise**](https://github.com/Tuinity/Moonrise) (third-party credits in [`docs/REFERENCES.md`](./docs/REFERENCES.md)).
+
+- **Server patches & patcher:** **GPLv3** ([`PATCHES-LICENSE`](./PATCHES-LICENSE); does not redistribute Mojang's JAR).
+- **`.lca` spec & library:** **MIT** (`api/anvil-api`, `io.github.leafcraftdev:anvil-api`).
+- **Disambiguation:** `LeafCraftDev/GoldLeaf` is an independent Folia/Paper fork and is not affiliated with `Winds-Studio/Leaf` (`LeafMC`), `LeavesMC`, or the `GoldenLeaf` / `LeafCraft` public Minecraft servers.
+- **Issues & feedback:** Report bugs or plugin regressions via [GitHub Issues](https://github.com/LeafCraftDev/GoldLeaf/issues) or [GitHub Discussions](https://github.com/LeafCraftDev/GoldLeaf/discussions).

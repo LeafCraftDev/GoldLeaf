@@ -7,6 +7,7 @@ build
 /run
 
 /folia-server/build.gradle.kts
+/folia-server/logs/
 /folia-server/src/minecraft
 /paper-server
 /folia-api/build.gradle.kts
@@ -17,3 +18,22 @@ build
 /folia-checkstyle/build.gradle.kts
 
 .idea/
+
+# JVM heap / crash dumps
+*.hprof
+hs_err_pid*
+replay_pid*
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
+# Local runtime & native cache directories
+.goldleaf-native-cache/
+.atlas-swap/
+/site-build/
+/scripts/out/
+/libraries/
+/logs/
+/versions/
+/goldleaf-lod-client/logs/

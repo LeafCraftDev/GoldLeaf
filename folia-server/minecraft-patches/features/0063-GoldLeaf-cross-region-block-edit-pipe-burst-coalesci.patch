@@ -1,0 +1,1087 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:02:18 -0600
+Subject: [PATCH] GoldLeaf: cross-region block edit pipe, burst coalescing, and
+ fast neighbor/chunk-cache paths
+
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 28f978f1704ff933a00dfee94df0521a6ef0dd5b..1a5618c051e300ebd7d642326a392641def00293 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -168,6 +168,9 @@ public final class RegionizedWorldData {
+             for (final ChunkHolder chunkHolder : from.chunkHoldersToBroadcast) {
+                 into.chunkHoldersToBroadcast.add(chunkHolder);
+             }
++            if (!from.goldleafBurstRelightChunks.isEmpty()) {
++                into.goldleafBurstRelightChunks.addAll(from.goldleafBurstRelightChunks);
++            }
+             // Paper start - RegionLocal dense-slot extension table merge (goldleaf-ADR-046, REGION-01)
+             io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onMerge(from, into, fromTickOffset, fromRedstoneTimeOffset);
+             // Paper end - RegionLocal dense-slot extension table merge
+@@ -389,6 +392,14 @@ public final class RegionizedWorldData {
+                     into.chunkHoldersToBroadcast.add(chunkHolder);
+                 }
+             }
++            if (!from.goldleafBurstRelightChunks.isEmpty()) {
++                for (final ChunkPos pos : from.goldleafBurstRelightChunks) {
++                    final RegionizedWorldData into = regionToData.get(CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift));
++                    if (into != null) {
++                        into.goldleafBurstRelightChunks.add(pos);
++                    }
++                }
++            }
+             // Paper start - RegionLocal dense-slot extension table split (goldleaf-ADR-046, REGION-01)
+             io.papermc.paper.threadedregions.spi.RegionLocalRegistry.onSplit(from, chunkToRegionShift, regionToData, dataSet);
+             // Paper end - RegionLocal dense-slot extension table split
+@@ -496,6 +507,11 @@ public final class RegionizedWorldData {
+     // Paper end - lazy RegionizedWorldData heavy subsystems & RegionLocal dense-slot extension table
+     public final List<LevelChunk> temporaryChunkTickList = new java.util.ArrayList<>();
+     public final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceLinkedOpenHashSet<>();
++    public final java.util.ArrayList<ChunkPos> goldleafBurstRelightChunks = new java.util.ArrayList<>();
++
++    public void goldleaf$recordBurstRelightChunk(final ChunkPos pos) {
++        this.goldleafBurstRelightChunks.add(pos);
++    }
+ 
+     // not transient
+     public java.util.ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> redstoneUpdateInfos;
+@@ -623,6 +639,7 @@ public final class RegionizedWorldData {
+         this.pathTypesByPosCache = null;
+         this.temporaryChunkTickList.clear();
+         this.chunkHoldersToBroadcast.clear();
++        this.goldleafBurstRelightChunks.clear();
+         this.redstoneUpdateInfos = null;
+         this.catSpawnerNextTick = 0;
+         this.patrolSpawnerNextTick = 0;
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 7d7c3582daa374a84b16fec98c750efda36522ca..da745a1191c12aa4550d7c3bd9068c99328b5322 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -43,6 +43,13 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+     private final RegionCallbacks<R, S> callbacks;
+     private final StampedLock regionLock = new StampedLock();
+     private Thread writeLockOwner;
++    // GoldLeaf start - SeqLock topology epoch for TickThread owned-section cache (odd = write in progress, even = stable)
++    private volatile long goldleaf$topologyEpoch = 0L;
++
++    public final long goldleaf$getTopologyEpoch() {
++        return this.goldleaf$topologyEpoch;
++    }
++    // GoldLeaf end - SeqLock topology epoch for TickThread owned-section cache
+ 
+     /*
+     static final record Operation(String type, int chunkX, int chunkZ) {}
+@@ -148,9 +155,11 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         }
+         this.regionLock.writeLock();
+         this.writeLockOwner = currentThread;
++        this.goldleaf$topologyEpoch = this.goldleaf$topologyEpoch + 1L;
+     }
+ 
+     private void releaseWriteLock() {
++        this.goldleaf$topologyEpoch = this.goldleaf$topologyEpoch + 1L;
+         this.writeLockOwner = null;
+         this.regionLock.tryUnlockWrite();
+     }
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index e91c55e324e4894869c35af62c8129990028245c..613d03ac45323e1875ec0124a7b20ed1a4bb228f 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -190,6 +190,7 @@ public final class TickRegionScheduler {
+         } else {
+             tickThreadRunner.currentTickingWorldRegionizedData = null;
+             tickThreadRunner.profiler = ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle.NO_OP_HANDLE; // Folia - profiler
++            tickThreadRunner.goldleaf$clearRegionOwnershipCache();
+         }
+     }
+ 
+@@ -456,6 +457,11 @@ public final class TickRegionScheduler {
+                 }
+ 
+                 io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi.exitToQuiescentAndReclaim(); // Paper - QSBR quiescent boundary
++                final io.papermc.paper.threadedregions.spi.TickThreadScratchPool taskScratchPool =
++                    io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++                if (taskScratchPool != null) {
++                    taskScratchPool.clearChunkCache();
++                }
+                 TickRegionScheduler.setTickTask(null);
+                 if (this.region != null) {
+                     TickRegionScheduler.setTickingRegion(null);
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index 0a238a6deaf6b6db6bc8974732e47e43a6daf409..b48bb42d638d2fc2c8551470d3ee724b4a6246cd 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -36,6 +36,10 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     // Paper - rewrite chunk system
+     private boolean hasChangedSections;
+     private final @Nullable ShortSet[] changedBlocksPerSection;
++    // GoldLeaf start - same-region burst coalescing for client section updates
++    private static final int GOLDLEAF_FULL_SECTION_BURST_THRESHOLD = 64;
++    private long goldleaf$fullDirtySectionMask;
++    // GoldLeaf end - same-region burst coalescing for client section updates
+     private final BitSet blockChangedLightSectionFilter = new BitSet();
+     private final BitSet skyChangedLightSectionFilter = new BitSet();
+     private final LevelLightEngine lightEngine;
+@@ -239,6 +243,9 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         boolean hadChangedSections = this.hasChangedSections;
+         int sectionIndex = this.levelHeightAccessor.getSectionIndex(pos.getY());
+         if (sectionIndex < 0 || sectionIndex >= this.changedBlocksPerSection.length) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
++        if (sectionIndex < 64 && (this.goldleaf$fullDirtySectionMask & (1L << sectionIndex)) != 0L) {
++            return false;
++        }
+         ShortSet changedBlocksInSection = this.changedBlocksPerSection[sectionIndex];
+         if (changedBlocksInSection == null) {
+             this.hasChangedSections = true;
+@@ -247,6 +254,10 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         }
+ 
+         changedBlocksInSection.add(SectionPos.sectionRelativePos(pos));
++        if (sectionIndex < 64 && changedBlocksInSection.size() >= GOLDLEAF_FULL_SECTION_BURST_THRESHOLD) {
++            this.goldleaf$fullDirtySectionMask |= (1L << sectionIndex);
++            this.changedBlocksPerSection[sectionIndex] = null;
++        }
+         return !hadChangedSections;
+     }
+ 
+@@ -290,6 +301,25 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     public void broadcastChanges(final LevelChunk chunk) {
+         if (this.hasChangesToBroadcast()) {
+             Level level = chunk.getLevel();
++            if (this.goldleaf$fullDirtySectionMask != 0L) {
++                this.goldleaf$fullDirtySectionMask = 0L;
++                this.hasChangedSections = false;
++                this.skyChangedLightSectionFilter.clear();
++                this.blockChangedLightSectionFilter.clear();
++                for (int sectionIndex = 0; sectionIndex < this.changedBlocksPerSection.length; sectionIndex++) {
++                    this.changedBlocksPerSection[sectionIndex] = null;
++                }
++                List<ServerPlayer> players = this.moonrise$getPlayers(false);
++                if (!players.isEmpty()) {
++                    this.broadcast(
++                        players,
++                        new net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket(
++                            chunk, this.lightEngine, null, null, true
++                        )
++                    );
++                }
++                return;
++            }
+             if (!this.skyChangedLightSectionFilter.isEmpty() || !this.blockChangedLightSectionFilter.isEmpty()) {
+                 List<ServerPlayer> borderPlayers = this.moonrise$getPlayers(true); // Paper - rewrite chunk system
+                 if (!borderPlayers.isEmpty()) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index ba9fc77bb02f8c699eebe1d018d7fa73797be35d..6049514bace37de6a5bb85be5e372d6e7a7f2250 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -84,15 +84,43 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public final void moonrise$setFullChunk(final int chunkX, final int chunkZ, final LevelChunk chunk) {
+         final long key = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ);
+         if (chunk == null) {
+-            this.fullChunks.remove(key);
++            final LevelChunk removed = this.fullChunks.remove(key);
++            if (removed != null) {
++                removed.goldleaf$setInFullChunks(false);
++            }
++            final io.papermc.paper.threadedregions.spi.TickThreadScratchPool pool =
++                io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++            if (pool != null) {
++                pool.invalidateCachedFullChunk(this.level, chunkX, chunkZ);
++            }
+         } else {
++            chunk.goldleaf$setInFullChunks(true);
+             this.fullChunks.put(key, chunk);
+         }
+     }
+ 
++    private @Nullable LevelChunk goldleaf$getFullChunkFast(final int chunkX, final int chunkZ) {
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool pool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        if (pool != null) {
++            final LevelChunk cached = pool.getCachedFullChunk(this.level, chunkX, chunkZ);
++            if (cached != null) {
++                if (cached.goldleaf$isInFullChunks()) {
++                    return cached;
++                }
++                pool.invalidateCachedFullChunk(this.level, chunkX, chunkZ);
++            }
++        }
++        final LevelChunk ret = this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        if (ret != null && pool != null) {
++            pool.putCachedFullChunk(this.level, chunkX, chunkZ, ret);
++        }
++        return ret;
++    }
++
+     @Override
+     public final LevelChunk moonrise$getFullChunkIfLoaded(final int chunkX, final int chunkZ) {
+-        return this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        return this.goldleaf$getFullChunkFast(chunkX, chunkZ);
+     }
+ 
+     @Override
+@@ -103,6 +131,15 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private ChunkAccess syncLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus) {
+         // Folia start - region threading
+         if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            if (toStatus == ChunkStatus.FULL
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)
++                && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++                final ChunkAccess deferred = (ChunkAccess) io.papermc.paper.spi.PaperCompatLocalitySpi
++                    .getOrCreateDeferredChunk(this.level, chunkX, chunkZ);
++                if (deferred != null) {
++                    return deferred;
++                }
++            }
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, chunkX, chunkZ, "Cannot asynchronously load chunks");
+             // Paper start - opt-in SYNC_CHUNK_LOAD runtime hazard counter SPI
+             if (io.papermc.paper.spi.PaperDiagnosticsSpi.isHazardMonitorActive()) {
+@@ -302,7 +339,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     @Nullable
+     public LevelChunk getChunkAtIfLoadedImmediately(int x, int z) {
+-        return this.fullChunks.get(ChunkPos.pack(x, z));
++        return this.goldleaf$getFullChunkFast(x, z);
+     }
+     // Paper end
+ 
+@@ -331,7 +368,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public @Nullable ChunkAccess getChunk(final int x, final int z, final ChunkStatus targetStatus, final boolean loadOrGenerate) {
+         // Paper start - rewrite chunk system
+         if (targetStatus == ChunkStatus.FULL) {
+-            final LevelChunk ret = this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
++            final LevelChunk ret = this.goldleaf$getFullChunkFast(x, z);
+ 
+             if (ret != null) {
+                 return ret;
+@@ -347,7 +384,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     @Override
+     public @Nullable LevelChunk getChunkNow(final int x, final int z) {
+         // Paper start - rewrite chunk system
+-        final LevelChunk ret = this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
++        final LevelChunk ret = this.goldleaf$getFullChunkFast(x, z);
+         if (!ca.spottedleaf.moonrise.common.PlatformHooks.get().hasCurrentlyLoadingChunk()) {
+             return ret;
+         }
+@@ -568,6 +605,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = this.level.getCurrentWorldData(); // Folia - region threading
+         profiler.push("broadcast");
+ 
++        if (!regionizedWorldData.goldleafBurstRelightChunks.isEmpty()) {
++            final java.util.List<ChunkPos> burstRelight = new java.util.ArrayList<>(regionizedWorldData.goldleafBurstRelightChunks);
++            regionizedWorldData.goldleafBurstRelightChunks.clear();
++            this.lightEngine.starlight$serverRelightChunks(burstRelight, null, null);
++        }
++
+         for (ChunkHolder chunkHolder : regionizedWorldData.chunkHoldersToBroadcast) { // Folia - region threading - note: do not need to thread check, as getChunkToSend is only non-null when the chunkholder is loaded
+             LevelChunk chunk = chunkHolder.getChunkToSend(); // Paper - rewrite chunk system
+             if (chunk != null) {
+@@ -1221,6 +1264,13 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public void blockChanged(final BlockPos pos) {
+         int xc = SectionPos.blockToSectionCoord(pos.getX());
+         int zc = SectionPos.blockToSectionCoord(pos.getZ());
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, xc, zc)
++            && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++            io.papermc.paper.spi.PaperCompatLocalitySpi.onCrossRegionBlockChanged(
++                this.level, pos.getX(), pos.getY(), pos.getZ()
++            );
++            return;
++        }
+         ChunkHolder chunk = this.getVisibleChunkIfPresent(ChunkPos.pack(xc, zc));
+         if (chunk != null && chunk.blockChanged(pos)) {
+             this.level.getCurrentWorldData().chunkHoldersToBroadcast.add(chunk); // Folia - region threading
+diff --git a/net/minecraft/server/level/ThreadedLevelLightEngine.java b/net/minecraft/server/level/ThreadedLevelLightEngine.java
+index 948a8a2b38d8ba3a2ea61cb2c85c3039bb938f2d..8867ca90df9eb28f7bb370fa51b1116c280faf51 100644
+--- a/net/minecraft/server/level/ThreadedLevelLightEngine.java
++++ b/net/minecraft/server/level/ThreadedLevelLightEngine.java
+@@ -186,8 +186,23 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+     @Override
+     public void checkBlock(final BlockPos pos) {
+         // Paper start - rewrite chunk system
++        final int chunkX = pos.getX() >> 4;
++        final int chunkZ = pos.getZ() >> 4;
++        final ServerLevel world = (ServerLevel) this.starlight$getLightEngine().getWorld();
++        if (world != null) {
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, chunkX, chunkZ)) {
++                if (io.papermc.paper.spi.PaperCompatLocalitySpi.hasActiveCrossRegionBatch(world, chunkX, chunkZ)) {
++                    return;
++                }
++            } else {
++                final net.minecraft.world.level.chunk.LevelChunk loaded = world.getChunkIfLoaded(chunkX, chunkZ);
++                if (loaded != null && loaded.goldleaf$recordLightCheckAndShouldCoalesce(world)) {
++                    return;
++                }
++            }
++        }
+         final BlockPos posCopy = pos.immutable();
+-        this.queueTaskForSection(posCopy.getX() >> 4, posCopy.getY() >> 4, posCopy.getZ() >> 4, () -> {
++        this.queueTaskForSection(chunkX, posCopy.getY() >> 4, chunkZ, () -> {
+             return ThreadedLevelLightEngine.this.starlight$getLightEngine().blockChange(posCopy);
+         });
+         // Paper end - rewrite chunk system
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index dcc83b5fbd7ad237d6bd7e996afca699ea714eb7..3b6867ab7a5835e9a45d7be13f58b01a773378a1 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1147,7 +1147,20 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+         }
+         // GoldLeaf end - cross-seam read-only halo fence
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, pos, "Updating block asynchronously"); // Folia - region threading
++        if (this instanceof ServerLevel serverLevel
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, pos)) {
++            if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++                if (!this.isInValidBounds(pos) || (!this.isClientSide() && this.isDebug())) {
++                    return false;
++                }
++                return io.papermc.paper.spi.PaperCompatLocalitySpi.enqueueCrossRegionBlockEdit(
++                    serverLevel, pos.getX(), pos.getY(), pos.getZ(), blockState, updateFlags
++                ) != null;
++            }
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverLevel, pos, "Updating block asynchronously"); // Folia - region threading
++        } else {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, pos, "Updating block asynchronously"); // Folia - region threading
++        }
+         final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData(); // Folia - region threading
+         // CraftBukkit start - tree generation
+         if (worldData.captureTreeGeneration) { // Folia - region threading
+@@ -1434,6 +1447,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         if (!this.isInValidBounds(pos)) {
+             return Blocks.VOID_AIR.defaultBlockState();
+         }
++        if (this instanceof ServerLevel serverLevel
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, pos)
++            && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++            final BlockState crossRegion = (BlockState) io.papermc.paper.spi.PaperCompatLocalitySpi
++                .readCrossRegionBlockState(serverLevel, pos.getX(), pos.getY(), pos.getZ());
++            return crossRegion != null ? crossRegion : Blocks.AIR.defaultBlockState();
++        }
+ 
+         ChunkAccess chunk = this.getChunk(pos.getX() >> 4, pos.getZ() >> 4, ChunkStatus.FULL, true); // Paper - manually inline to reduce hops and avoid unnecessary null check to reduce total byte code size, this should never return null and if it does we will see it the next line but the real stack trace will matter in the chunk engine
+         return chunk.getBlockState(pos);
+@@ -1816,18 +1836,18 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         }
+         // Folia end - region threading
+         // Paper start - Perf: Optimize capturedTileEntities lookup
+-        net.minecraft.world.level.block.entity.BlockEntity blockEntity;
+-        if (!this.getCurrentWorldData().capturedTileEntities.isEmpty() && (blockEntity = this.getCurrentWorldData().capturedTileEntities.get(pos)) != null) { // Folia - region threading
+-            return blockEntity;
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData();
++        if (worldData != null && !worldData.capturedTileEntities.isEmpty()) { // Folia - region threading
++            final net.minecraft.world.level.block.entity.BlockEntity blockEntity = worldData.capturedTileEntities.get(pos);
++            if (blockEntity != null) {
++                return blockEntity;
++            }
+         }
+         // Paper end - Perf: Optimize capturedTileEntities lookup
+         if (!this.isInValidBounds(pos)) {
+             return null;
+-        } else {
+-            return !this.isClientSide() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() // Paper - rewrite chunk system
+-                ? null
+-                : this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
+         }
++        return this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
+     }
+ 
+     public void setBlockEntity(final BlockEntity blockEntity) {
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 44fcc919a2de54c3ceb0fd0875aadaea083fabad..5d8b9a2698c35c4cf3196b92810641283ee37592 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -100,6 +100,37 @@ public abstract class BlockBehaviour implements FeatureElement {
+     protected final BlockBehaviour.Properties properties;
+     protected final Optional<ResourceKey<LootTable>> drops;
+     protected final String descriptionId;
++    // GoldLeaf start - precomputed custom updateShape override flag
++    private static final ClassValue<Boolean> GOLDLEAF_OVERRIDES_UPDATE_SHAPE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            for (Class<?> c = type; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(
++                        "updateShape",
++                        BlockState.class,
++                        LevelReader.class,
++                        ScheduledTickAccess.class,
++                        BlockPos.class,
++                        Direction.class,
++                        BlockPos.class,
++                        BlockState.class,
++                        RandomSource.class
++                    );
++                    return Boolean.TRUE;
++                } catch (final NoSuchMethodException ignored) {
++                    // continue walking hierarchy
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++    private final boolean goldleaf$hasCustomUpdateShape;
++
++    public final boolean goldleaf$hasCustomUpdateShape() {
++        return this.goldleaf$hasCustomUpdateShape;
++    }
++    // GoldLeaf end - precomputed custom updateShape override flag
+ 
+     public BlockBehaviour(final BlockBehaviour.Properties properties) {
+         this.hasCollision = properties.hasCollision;
+@@ -116,6 +147,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+         this.dynamicShape = properties.dynamicShape;
+         this.requiredFeatures = properties.requiredFeatures;
+         this.properties = properties;
++        this.goldleaf$hasCustomUpdateShape = GOLDLEAF_OVERRIDES_UPDATE_SHAPE.get(this.getClass());
+     }
+ 
+     public BlockBehaviour.Properties properties() {
+@@ -556,6 +588,11 @@ public abstract class BlockBehaviour implements FeatureElement {
+         private final Block blockOwner;
+         private final Holder.Reference<Block> reference;
+         // Paper end - optimise TypedInstance
++        private final boolean goldleaf$hasCustomUpdateShape; // GoldLeaf - precomputed custom updateShape flag
++
++        public final boolean goldleaf$hasCustomUpdateShape() {
++            return this.goldleaf$hasCustomUpdateShape;
++        }
+ 
+         protected BlockStateBase(final Block owner, final Property<?>[] propertyKeys, final Comparable<?>[] propertyValues) {
+             super(owner, propertyKeys, propertyValues);
+@@ -563,6 +600,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.blockOwner = owner;
+             this.reference = owner.builtInRegistryHolder();
+             // Paper end - optimise TypedInstance
++            this.goldleaf$hasCustomUpdateShape = owner.goldleaf$hasCustomUpdateShape();
+             BlockBehaviour.Properties properties = owner.properties;
+             this.lightEmission = properties.lightEmission.applyAsInt(this.asState());
+             this.useShapeForLightOcclusion = owner.useShapeForLightOcclusion(this.asState());
+@@ -923,6 +961,66 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public final void updateNeighbourShapes(final LevelAccessor level, final BlockPos pos, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
++            // GoldLeaf start - no-op updateShape fast-path & in-chunk neighbor scan
++            if (level instanceof ServerLevel serverLevel) {
++                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
++                if (worldData != null
++                    && !worldData.captureTreeGeneration
++                    && worldData.neighborUpdater instanceof net.minecraft.world.level.redstone.CollectingNeighborUpdater collectingUpdater
++                    && collectingUpdater.goldleaf$canFastSkipNoopShapeUpdates()) {
++                    final int px = pos.getX();
++                    final int py = pos.getY();
++                    final int pz = pos.getZ();
++                    final int centerCX = px >> 4;
++                    final int centerCZ = pz >> 4;
++                    final boolean ownsCenter = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerCX, centerCZ);
++                    final net.minecraft.server.level.ServerChunkCache chunkSource = serverLevel.getChunkSource();
++                    final net.minecraft.world.level.chunk.LevelChunk centerChunk = chunkSource.getChunkAtIfLoadedImmediately(centerCX, centerCZ);
++                    BlockPos.MutableBlockPos blockPos = null;
++                    final BlockState selfState = this.asState();
++                    for (final Direction direction : BlockBehaviour.UPDATE_SHAPE_ORDER) {
++                        final int nx = px + direction.getStepX();
++                        final int ny = py + direction.getStepY();
++                        final int nz = pz + direction.getStepZ();
++                        final int ncx = nx >> 4;
++                        final int ncz = nz >> 4;
++                        final boolean sameChunk = ncx == centerCX && ncz == centerCZ;
++                        final boolean ownsNeighbor = sameChunk
++                            ? ownsCenter
++                            : ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, ncx, ncz);
++                        if (!ownsNeighbor) {
++                            if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()
++                                || io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null) {
++                                continue;
++                            }
++                            if (blockPos == null) {
++                                blockPos = new BlockPos.MutableBlockPos();
++                            }
++                            blockPos.set(nx, ny, nz);
++                            serverLevel.neighborShapeChanged(direction.getOpposite(), blockPos, pos, selfState, updateFlags, updateLimit);
++                            continue;
++                        }
++                        final net.minecraft.world.level.chunk.LevelChunk neighborChunk =
++                            sameChunk && centerChunk != null && centerChunk.isLoaded()
++                                ? centerChunk
++                                : chunkSource.getChunkAtIfLoadedImmediately(ncx, ncz);
++                        if (neighborChunk == null) {
++                            continue;
++                        }
++                        final BlockState neighborState = neighborChunk.getBlockStateFinal(nx, ny, nz);
++                        if (!neighborState.goldleaf$hasCustomUpdateShape()) {
++                            continue;
++                        }
++                        if (blockPos == null) {
++                            blockPos = new BlockPos.MutableBlockPos();
++                        }
++                        blockPos.set(nx, ny, nz);
++                        serverLevel.neighborShapeChanged(direction.getOpposite(), blockPos, pos, selfState, updateFlags, updateLimit);
++                    }
++                    return;
++                }
++            }
++            // GoldLeaf end - no-op updateShape fast-path & in-chunk neighbor scan
+             BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+ 
+             for (Direction direction : BlockBehaviour.UPDATE_SHAPE_ORDER) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 5acd698ecce48e34ca8e17c4e7d5a2240fc562d7..2ace84c5435b879373b45ab29504183f2988fc82 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -92,7 +92,8 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+     };
+     private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = Maps.newHashMap();
+-    private boolean loaded;
++    private volatile boolean loaded;
++    private volatile boolean goldleaf$inFullChunks;
+     private final ServerLevel level; // CraftBukkit - type
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+     private LevelChunk.@Nullable PostLoadProcessor postLoad;
+@@ -204,6 +205,83 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     private final int maxSection;
+     private final boolean debug;
+     private final BlockState defaultBlockState;
++    // GoldLeaf start - per-block setBlockState de-overhead & light-burst coalescing
++    private static final int GOLDLEAF_LIGHT_BURST_THRESHOLD = 64;
++    private final @Nullable Heightmap goldleaf$hmMotionBlocking;
++    private final @Nullable Heightmap goldleaf$hmMotionBlockingNoLeaves;
++    private final @Nullable Heightmap goldleaf$hmOceanFloor;
++    private final @Nullable Heightmap goldleaf$hmWorldSurface;
++    private final @Nullable String goldleaf$dimensionKey;
++    private long goldleaf$lastPagerNotifyTick = Long.MIN_VALUE;
++    private long goldleaf$lastResidencyDirtyTick = Long.MIN_VALUE;
++    private long goldleaf$lightBurstTick = Long.MIN_VALUE;
++    private int goldleaf$lightBurstCount;
++    private boolean goldleaf$lightBurstRelightQueued;
++    private ca.spottedleaf.moonrise.spi.@Nullable ChunkResidencySpi goldleaf$cachedResidencySpi;
++    private long goldleaf$cachedResidencyEpoch = Long.MIN_VALUE;
++    private ca.spottedleaf.moonrise.spi.ChunkResidencySpi.@Nullable ChunkEditHandle goldleaf$cachedResidencyHandle;
++
++    public boolean goldleaf$isInFullChunks() {
++        return this.goldleaf$inFullChunks;
++    }
++
++    public void goldleaf$setInFullChunks(final boolean inFullChunks) {
++        this.goldleaf$inFullChunks = inFullChunks;
++    }
++
++    public boolean goldleaf$recordLightCheckAndShouldCoalesce(final ServerLevel world) {
++        final long tick = world.getGameTime();
++        if (tick != this.goldleaf$lightBurstTick) {
++            this.goldleaf$lightBurstTick = tick;
++            this.goldleaf$lightBurstCount = 0;
++            this.goldleaf$lightBurstRelightQueued = false;
++        }
++        if (++this.goldleaf$lightBurstCount <= GOLDLEAF_LIGHT_BURST_THRESHOLD) {
++            return false;
++        }
++        if (!this.goldleaf$lightBurstRelightQueued) {
++            this.goldleaf$lightBurstRelightQueued = true;
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = world.getCurrentWorldData();
++            if (worldData != null) {
++                worldData.goldleaf$recordBurstRelightChunk(this.chunkPos);
++            }
++        }
++        return true;
++    }
++
++    public void goldleaf$updateHeightmaps(final int localX, final int y, final int localZ, final BlockState state) {
++        if (this.goldleaf$hmMotionBlocking != null) {
++            this.goldleaf$hmMotionBlocking.update(localX, y, localZ, state);
++            this.goldleaf$hmMotionBlockingNoLeaves.update(localX, y, localZ, state);
++            this.goldleaf$hmOceanFloor.update(localX, y, localZ, state);
++            this.goldleaf$hmWorldSurface.update(localX, y, localZ, state);
++        } else {
++            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
++            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
++            this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
++            this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
++        }
++    }
++
++    public void goldleaf$updateHeightmapsCuboid(
++        final int lxMin,
++        final int lxMax,
++        final int yMin,
++        final int yMax,
++        final int lzMin,
++        final int lzMax,
++        final BlockState state
++    ) {
++        dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmapsCuboid(
++            this,
++            this.goldleaf$hmMotionBlocking != null ? this.goldleaf$hmMotionBlocking : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING),
++            this.goldleaf$hmMotionBlockingNoLeaves != null ? this.goldleaf$hmMotionBlockingNoLeaves : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES),
++            this.goldleaf$hmOceanFloor != null ? this.goldleaf$hmOceanFloor : this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR),
++            this.goldleaf$hmWorldSurface != null ? this.goldleaf$hmWorldSurface : this.heightmaps.get(Heightmap.Types.WORLD_SURFACE),
++            lxMin, lxMax, yMin, yMax, lzMin, lzMax, state
++        );
++    }
++    // GoldLeaf end - per-block setBlockState de-overhead & light-burst coalescing
+ 
+     @Override
+     public final BlockState moonrise$getBlock(final int x, final int y, final int z) {
+@@ -305,6 +383,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         final boolean empty = ((Object)this instanceof EmptyLevelChunk);
+         this.debug = !empty && this.level != null && this.level.isDebug();
+         this.defaultBlockState = empty ? VOID_AIR_BLOCKSTATE : AIR_BLOCKSTATE;
++        this.goldleaf$hmMotionBlocking = this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING);
++        this.goldleaf$hmMotionBlockingNoLeaves = this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
++        this.goldleaf$hmOceanFloor = this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR);
++        this.goldleaf$hmWorldSurface = this.heightmaps.get(Heightmap.Types.WORLD_SURFACE);
++        this.goldleaf$dimensionKey = this.level != null ? this.level.dimension().identifier().toString() : null;
+         // Paper end - get block chunk optimisation
+     }
+ 
+@@ -394,7 +477,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         super.markUnsaved(); // Folia - region threading - unsavedListener is not really use
+         this.goldleaf$chunkContentEpoch++;
+         if (this.level instanceof ServerLevel serverLevel) {
+-            ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi.notifyChunkMutated(serverLevel, this.chunkPos.longKey());
++            final long tick = serverLevel.getGameTime();
++            if (this.goldleaf$lastPagerNotifyTick != tick) {
++                this.goldleaf$lastPagerNotifyTick = tick;
++                ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi.notifyChunkMutated(serverLevel, this.chunkPos.longKey());
++            }
+         }
+         if (this.loaded) {
+             if (!(this.getInhabitedTime() == 0L
+@@ -569,7 +656,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     @Override
+     public @Nullable BlockState setBlockState(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int flags) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Folia - region threading
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, pos)) {
++            if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++                return (BlockState) io.papermc.paper.spi.PaperCompatLocalitySpi.enqueueCrossRegionBlockEdit(
++                    this.level, pos.getX(), pos.getY(), pos.getZ(), state, flags
++                );
++            }
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Folia - region threading
++        }
+         int y = pos.getY();
+         int sectionIndex = this.getSectionIndex(y);
+         int localX = pos.getX() & 15;
+@@ -587,7 +681,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             oldState = desc.setBlockStateInPlace(sectionIndex, localX, localY, localZ, state);
+             if (oldState == null) {
+                 section = this.getSection(sectionIndex);
+-                oldState = section.setBlockState(localX, localY, localZ, state);
++                oldState = section.setBlockState(localX, localY, localZ, state, false);
+             }
+         } else {
+             if (section == null) {
+@@ -597,7 +691,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             if (wasEmpty && state.isAir()) {
+                 return null;
+             }
+-            oldState = section.setBlockState(localX, localY, localZ, state);
++            oldState = section.setBlockState(localX, localY, localZ, state, false);
+         }
+         if (oldState == state) {
+             return null;
+@@ -612,21 +706,49 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         // Paper start - cold-section residency and dirty-voxel halo SPI notifications
+         final ca.spottedleaf.moonrise.spi.ChunkResidencySpi residencySpi = ca.spottedleaf.moonrise.spi.ChunkResidencySpi.get();
+         final boolean haloActive = io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.isActive();
++        final long goldleafGameTime = this.level instanceof ServerLevel sl ? sl.getGameTime() : Long.MIN_VALUE;
+         if ((residencySpi != null || haloActive) && this.level instanceof ServerLevel serverLevel) {
+             final int localPos12 = (localY << 8) | (localZ << 4) | localX;
+             final int runtimeStateId = Block.getId(state) & io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.RUNTIME_STATE_MASK;
+             final io.papermc.paper.threadedregions.RegionizedWorldData currentWorldData = serverLevel.getCurrentWorldData();
+             if (residencySpi != null) {
+-                residencySpi.onChunkBlockEdited(
+-                    serverLevel.dimension().identifier().toString(),
+-                    this.chunkPos.x(),
+-                    this.chunkPos.z(),
+-                    this.getSectionIndex(y),
+-                    localPos12,
+-                    runtimeStateId
+-                );
+-                if (currentWorldData != null) {
+-                    currentWorldData.recordResidencyDirtyChunk(this.chunkPos.x(), this.chunkPos.z());
++                final long spiEpoch = residencySpi.installEpoch();
++                if (spiEpoch != 0L) {
++                    ca.spottedleaf.moonrise.spi.ChunkResidencySpi.ChunkEditHandle handle =
++                        this.goldleaf$cachedResidencySpi == residencySpi ? this.goldleaf$cachedResidencyHandle : null;
++                    if (handle == null || !handle.isValid()) {
++                        if (this.goldleaf$cachedResidencySpi != residencySpi
++                            || this.goldleaf$cachedResidencyEpoch != spiEpoch
++                            || handle != null) {
++                            final String dimKey = this.goldleaf$dimensionKey != null
++                                ? this.goldleaf$dimensionKey
++                                : serverLevel.dimension().identifier().toString();
++                            handle = residencySpi.resolveChunkHandle(dimKey, this.chunkPos.x(), this.chunkPos.z());
++                            this.goldleaf$cachedResidencySpi = residencySpi;
++                            this.goldleaf$cachedResidencyEpoch = spiEpoch;
++                            this.goldleaf$cachedResidencyHandle = handle;
++                        }
++                    }
++                    if (handle != null) {
++                        handle.recordBlockEdited(sectionIndex, localPos12, runtimeStateId);
++                        if (currentWorldData != null && this.goldleaf$lastResidencyDirtyTick != goldleafGameTime) {
++                            this.goldleaf$lastResidencyDirtyTick = goldleafGameTime;
++                            currentWorldData.recordResidencyDirtyChunk(this.chunkPos.x(), this.chunkPos.z());
++                        }
++                    }
++                } else {
++                    residencySpi.onChunkBlockEdited(
++                        this.goldleaf$dimensionKey != null ? this.goldleaf$dimensionKey : serverLevel.dimension().identifier().toString(),
++                        this.chunkPos.x(),
++                        this.chunkPos.z(),
++                        sectionIndex,
++                        localPos12,
++                        runtimeStateId
++                    );
++                    if (currentWorldData != null && this.goldleaf$lastResidencyDirtyTick != goldleafGameTime) {
++                        this.goldleaf$lastResidencyDirtyTick = goldleafGameTime;
++                        currentWorldData.recordResidencyDirtyChunk(this.chunkPos.x(), this.chunkPos.z());
++                    }
+                 }
+             }
+             if (haloActive && currentWorldData != null) {
+@@ -643,10 +765,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+         Block newBlock = state.getBlock();
+         this.paper$recordBlockExemption(newBlock); // GoldLeaf - ADR-006 specialist/piston exemption tracking
+-        this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
++        this.goldleaf$updateHeightmaps(localX, y, localZ, state);
+         boolean isEmpty = section != null ? section.hasOnlyAir() : this.paper$isSectionEmpty(sectionIndex);
+         if (wasEmpty != isEmpty) {
+             this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, isEmpty);
+@@ -726,12 +845,6 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+ 
+         this.markUnsaved();
+-        if (this.level instanceof ServerLevel serverLevel) {
+-            ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi.notifyChunkMutated(
+-                serverLevel,
+-                ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkPos.x(), this.chunkPos.z())
+-            );
+-        }
+         return oldState;
+     }
+ 
+@@ -752,12 +865,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     public @Nullable BlockEntity getBlockEntity(final BlockPos pos, final LevelChunk.EntityCreationType creationType) {
+         // CraftBukkit start
+-        BlockEntity blockEntity = this.level.getCurrentWorldData().capturedTileEntities.get(pos); // Folia - region threading
+-        if (blockEntity == null) {
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level.getCurrentWorldData(); // Folia - region threading
++        final boolean hasCaptured = worldData != null && !worldData.capturedTileEntities.isEmpty();
++        BlockEntity blockEntity = hasCaptured ? worldData.capturedTileEntities.get(pos) : null;
++        if (blockEntity == null && !this.blockEntities.isEmpty()) {
+             blockEntity = this.blockEntities.get(pos);
+         }
+         // CraftBukkit end
+-        if (blockEntity == null) {
++        if (blockEntity == null && !this.pendingBlockEntities.isEmpty()) {
+             CompoundTag tag = this.pendingBlockEntities.remove(pos);
+             if (tag != null) {
+                 BlockEntity promoted = this.promotePendingBlockEntity(pos, tag);
+@@ -978,6 +1093,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.paper$executionMask = 0;
+         this.paper$exemptionFlags = 0;
+         this.paper$activityCounters = null;
++        this.goldleaf$cachedResidencySpi = null;
++        this.goldleaf$cachedResidencyEpoch = Long.MIN_VALUE;
++        this.goldleaf$cachedResidencyHandle = null;
+         final ca.spottedleaf.moonrise.spi.ChunkResidencySpi residencySpi = ca.spottedleaf.moonrise.spi.ChunkResidencySpi.get();
+         if (residencySpi != null && this.level instanceof ServerLevel serverLevel) {
+             residencySpi.onChunkUnloaded(serverLevel.dimension().identifier().toString(), this.chunkPos.x(), this.chunkPos.z());
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 94f10c32e2115ca81bcb44a974c1b6bb7fa46845..9163696954d82964d52b0726de8e10f71da71e95 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -16,7 +16,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private short tickingFluidCount;
+     private volatile @org.jspecify.annotations.Nullable PalettedContainer<BlockState> states;
+     private volatile ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$directBacking;
+-    private @org.jspecify.annotations.Nullable BlockState paper$uniformState;
++    private volatile @org.jspecify.annotations.Nullable BlockState paper$uniformState;
+     private @org.jspecify.annotations.Nullable PalettedContainerFactory paper$lazyFactory;
+     private net.minecraft.world.level.@org.jspecify.annotations.Nullable Level paper$lazyLevel;
+     private net.minecraft.world.level.@org.jspecify.annotations.Nullable ChunkPos paper$lazyPos;
+@@ -98,6 +98,182 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return true;
+     }
+ 
++    public static final int UNIFORM_REPLACE_NOOP = -1;
++    public static final int UNIFORM_REPLACE_INELIGIBLE = 0;
++    public static final int UNIFORM_REPLACE_LIGHT_CLEAN = 1;
++    public static final int UNIFORM_REPLACE_LIGHT_DIRTY = 2;
++    public static final long FILL_BOX_LIGHT_DIRTY_MASK = 1L << 62;
++
++    /**
++     * Overwrites an entire 16x16x16 section (air or non-air) with a single uniform non-ticking,
++     * non-special-colliding {@link BlockState} in O(1), detaching any cold backing ({@code S-002})
++     * and reporting whether light properties changed across the section.
++     */
++    public int paper$replaceUniformBlockSection(
++        final BlockState state,
++        final short nonEmptyCount,
++        final short fluidCount,
++        final short tickingFluidCount
++    ) {
++        if (state.isRandomlyTicking()
++            || ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(state)) {
++            return UNIFORM_REPLACE_INELIGIBLE;
++        }
++        if (this.hasOnlyAir() && state.isAir()) {
++            return UNIFORM_REPLACE_NOOP;
++        }
++        final BlockState prevUniform = this.paper$getUniformStateFast();
++        if (prevUniform == state) {
++            return UNIFORM_REPLACE_NOOP;
++        }
++        final byte newHint = computeUniformLightOpacityHint(state);
++        final boolean lightDirty;
++        if (prevUniform != null) {
++            lightDirty = net.minecraft.world.level.lighting.LightEngine.hasDifferentLightProperties(prevUniform, state);
++        } else {
++            final byte prevHint = this.hasOnlyAir()
++                ? LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING
++                : this.goldleaf$lightOpacityHint;
++            lightDirty = !(prevHint != LIGHT_OPACITY_HINT_MIXED && prevHint == newHint);
++        }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prevDirect = this.paper$directBacking;
++        this.paper$directBacking = null;
++        this.paper$uniformState = state;
++        final PalettedContainer<BlockState> curStates = this.states;
++        if (curStates != null) {
++            curStates.paper$installUniform(state);
++        } else if (prevDirect != null) {
++            prevDirect.onDetachedFromContainer();
++        }
++        this.nonEmptyBlockCount = nonEmptyCount;
++        this.fluidCount = fluidCount;
++        this.tickingBlockCount = 0;
++        this.tickingFluidCount = tickingFluidCount;
++        this.specialCollidingBlocks = 0;
++        this.tickingBlocks.clear();
++        this.goldleaf$lightOpacityHint = newHint;
++        this.paper$sectionEpoch++;
++        return lightDirty ? UNIFORM_REPLACE_LIGHT_DIRTY : UNIFORM_REPLACE_LIGHT_CLEAN;
++    }
++
++    /**
++     * Fills an axis-aligned sub-box {@code [lxMin..lxMax] x [lyMin..lyMax] x [lzMin..lzMax]} inside
++     * this section with {@code state}, updating block/fluid/ticking counts accurately and bumping
++     * {@code paper$sectionEpoch} once if any voxel changed. Returns {@code applied | (lightDirty ? FILL_BOX_LIGHT_DIRTY_MASK : 0L)}.
++     */
++    public long paper$fillBox(
++        final int lxMin,
++        final int lyMin,
++        final int lzMin,
++        final int lxMax,
++        final int lyMax,
++        final int lzMax,
++        final BlockState state,
++        final @org.jspecify.annotations.Nullable LevelChunk ownerChunk,
++        final int chunkBaseX,
++        final int sectionBaseY,
++        final int chunkBaseZ
++    ) {
++        if (this.hasOnlyAir() && state.isAir()) {
++            return 0L;
++        }
++        final BlockState prevUniform = this.paper$getUniformStateFast();
++        if (prevUniform == state) {
++            return 0L;
++        }
++        final boolean targetIsAir = state.isAir();
++        final boolean targetTicking = !targetIsAir && state.isRandomlyTicking();
++        final FluidState targetFluid = targetIsAir ? null : state.getFluidState();
++        final boolean targetHasFluid = targetFluid != null && !targetFluid.isEmpty();
++        final boolean targetFluidTicking = targetHasFluid && targetFluid.isRandomlyTicking();
++        final boolean targetSpecial = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(state);
++        final boolean checkBlockEntities = ownerChunk != null && !state.hasBlockEntity() && !ownerChunk.getBlockEntities().isEmpty();
++        final net.minecraft.core.BlockPos.MutableBlockPos bePos = checkBlockEntities
++            ? new net.minecraft.core.BlockPos.MutableBlockPos()
++            : null;
++
++        final PalettedContainer<BlockState> targetStates = this.getStates();
++        int applied = 0;
++        boolean lightDirty = false;
++        short nonEmptyDelta = 0;
++        short tickingDelta = 0;
++        short fluidDelta = 0;
++        short tickingFluidDelta = 0;
++        short specialDelta = 0;
++
++        for (int ly = lyMin; ly <= lyMax; ly++) {
++            for (int lz = lzMin; lz <= lzMax; lz++) {
++                for (int lx = lxMin; lx <= lxMax; lx++) {
++                    final BlockState previous = targetStates.getAndSetUnchecked(lx, ly, lz, state);
++                    if (previous == state) {
++                        continue;
++                    }
++                    applied++;
++                    if (!lightDirty && net.minecraft.world.level.lighting.LightEngine.hasDifferentLightProperties(previous, state)) {
++                        lightDirty = true;
++                    }
++                    if (!previous.isAir()) {
++                        nonEmptyDelta--;
++                        if (previous.isRandomlyTicking()) {
++                            tickingDelta--;
++                            if (!targetTicking) {
++                                this.tickingBlocks.remove((short) (lx | (lz << 4) | (ly << 8)));
++                            }
++                        } else if (targetTicking) {
++                            this.tickingBlocks.add((short) (lx | (lz << 4) | (ly << 8)));
++                        }
++                        final FluidState prevFluid = previous.getFluidState();
++                        if (!prevFluid.isEmpty()) {
++                            fluidDelta--;
++                            if (prevFluid.isRandomlyTicking()) {
++                                tickingFluidDelta--;
++                            }
++                        }
++                    } else if (targetTicking) {
++                        this.tickingBlocks.add((short) (lx | (lz << 4) | (ly << 8)));
++                    }
++                    if (!targetIsAir) {
++                        nonEmptyDelta++;
++                        if (targetTicking) {
++                            tickingDelta++;
++                        }
++                        if (targetHasFluid) {
++                            fluidDelta++;
++                            if (targetFluidTicking) {
++                                tickingFluidDelta++;
++                            }
++                        }
++                    }
++                    if (!this.isClient) {
++                        final boolean prevSpecial = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(previous);
++                        if (prevSpecial != targetSpecial) {
++                            specialDelta += prevSpecial ? (short) -1 : (short) 1;
++                        }
++                    } else if (targetSpecial) {
++                        this.specialCollidingBlocks = CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS;
++                    }
++                    if (checkBlockEntities && previous.hasBlockEntity()) {
++                        bePos.set(chunkBaseX + lx, sectionBaseY + ly, chunkBaseZ + lz);
++                        ownerChunk.removeBlockEntity(bePos);
++                    }
++                }
++            }
++        }
++
++        if (applied > 0) {
++            this.nonEmptyBlockCount += nonEmptyDelta;
++            this.tickingBlockCount += tickingDelta;
++            this.fluidCount += fluidDelta;
++            this.tickingFluidCount += tickingFluidDelta;
++            if (!this.isClient) {
++                this.specialCollidingBlocks += specialDelta;
++            }
++            this.goldleaf$lightOpacityHint = LIGHT_OPACITY_HINT_MIXED;
++            this.paper$sectionEpoch++;
++        }
++        return (applied & 0xFFFFFFFFL) | (lightDirty ? FILL_BOX_LIGHT_DIRTY_MASK : 0L);
++    }
++
+     public boolean paper$installBulk4BitSection(
+         final java.util.List<BlockState> uniquePalette,
+         final long[] raw4BitLongs,
+@@ -390,8 +566,14 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (s == null) {
+             return this.paper$directBacking == null ? this.paper$uniformState : null;
+         }
+-        if (s.paper$getColdBacking() == null && s.data.palette() instanceof SingleValuePalette<BlockState> single) {
+-            return single.valueFor(0);
++        if (s.paper$getColdBacking() == null) {
++            final PalettedContainer.Data<BlockState> data = s.data;
++            if (data.storage() instanceof net.minecraft.util.ZeroBitStorage && data.palette().getSize() == 1) {
++                return data.palette().valueFor(0);
++            }
++            if (data.palette() instanceof SingleValuePalette<BlockState> single) {
++                return single.valueFor(0);
++            }
+         }
+         return null;
+     }
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 295e5874c0777789a9e2cb51b09577753facecb2..edf52dc6986d9786147271505a57ccd74d47cc30 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -32,6 +32,10 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         this.debugListener = debugListener;
+     }
+ 
++    public boolean goldleaf$canFastSkipNoopShapeUpdates() {
++        return this.count == 0 && this.debugListener == null;
++    }
++
+     @Override
+     public void shapeUpdate(
+         final Direction direction,
+@@ -66,11 +70,16 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     }
+ 
+     private void addAndRun(final BlockPos pos, final CollectingNeighborUpdater.NeighborUpdates update) {
+-        if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
+-            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, pos)) {
+-            // Cross-seam neighbor update across a RegionShardFence boundary; authoritative remote
+-            // shard owns the neighbor side (goldleaf-ADR-001/ADR-034, F-001).
+-            return;
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, pos)) {
++            if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null) {
++                // Cross-seam neighbor update across a RegionShardFence boundary; authoritative remote
++                // shard owns the neighbor side (goldleaf-ADR-001/ADR-034, F-001).
++                return;
++            }
++            if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++                // Cross-region neighbor update suppressed off-owner when Engine-Managed Locality is active (F-001).
++                return;
++            }
+         }
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Adding block without owning region"); // Folia - region threading
+         boolean runningAlready = this.count > 0;
+@@ -199,8 +208,9 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     ) implements CollectingNeighborUpdater.NeighborUpdates {
+         @Override
+         public boolean runNext(final Level level) {
+-            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, this.pos, 25) && level.getChunkIfLoaded(this.pos) != null) { // Folia - block updates in unloaded chunks
+-            NeighborUpdater.executeShapeUpdate(level, this.direction, this.pos, this.neighborPos, this.neighborState, this.updateFlags, this.updateLimit);
++            final net.minecraft.world.level.chunk.LevelChunk chunk;
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, this.pos, 25) && (chunk = level.getChunkIfLoaded(this.pos)) != null) { // Folia - block updates in unloaded chunks
++                NeighborUpdater.executeShapeUpdate(level, chunk, this.direction, this.pos, this.neighborPos, this.neighborState, this.updateFlags, this.updateLimit);
+             } // Folia - block updates in unloaded chunks
+             return false;
+         }
+diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
+index 041ed95948ff6bb4cf3610ce4522a6ba105b6812..e75cd98cec116a7020cc7421e0ef9b9c742b5039 100644
+--- a/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -42,7 +42,25 @@ public interface NeighborUpdater {
+         final @Block.UpdateFlags int updateFlags,
+         final int updateLimit
+     ) {
+-        BlockState currentState = level.getBlockState(pos);
++        executeShapeUpdate(level, null, direction, pos, neighborPos, neighborState, updateFlags, updateLimit);
++    }
++
++    static void executeShapeUpdate(
++        final LevelAccessor level,
++        final net.minecraft.world.level.chunk.@Nullable LevelChunk loadedChunk,
++        final Direction direction,
++        final BlockPos pos,
++        final BlockPos neighborPos,
++        final BlockState neighborState,
++        final @Block.UpdateFlags int updateFlags,
++        final int updateLimit
++    ) {
++        final BlockState currentState = (loadedChunk != null && level instanceof Level l && !l.getCurrentWorldData().captureTreeGeneration)
++            ? loadedChunk.getBlockStateFinal(pos.getX(), pos.getY(), pos.getZ())
++            : level.getBlockState(pos);
++        if (!currentState.goldleaf$hasCustomUpdateShape()) {
++            return;
++        }
+         if ((updateFlags & Block.UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE) == 0 || !currentState.is(Blocks.REDSTONE_WIRE)) {
+             try {
+                 BlockState newState = currentState.updateShape(level, level, pos, direction, neighborPos, neighborState, level.getRandom());

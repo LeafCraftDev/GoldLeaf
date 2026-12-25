@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LeafCraftDev <dev@leafcraft.dev>
+Date: Mon, 22 Dec 2026 15:50:00 -0600
+Subject: [PATCH] Paper: Layer 1 cross-seam watch epoch guard, ghost resend skip, and staggered dynamic-sim refresh
+
+Prevent stale async cross-seam addReceivedChunk tasks from re-registering
+a player after unload/ghost eviction (fixing Already sent chunk crashes),
+route cross-region ghost-eviction removeReceivedChunk via queueTickTaskQueue,
+apply workingSetPager canSkipChunkPacketResend on cross-seam halo sends, and
+stagger periodicDynamicSimRefresh per player to eliminate 20-tick thundering
+herd spikes.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -607,6 +607,11 @@
+             new java.util.concurrent.atomic.AtomicInteger();
+         private int paper$lastReportedPendingGen;
+         // GoldLeaf end - ADR-012 aggregate global pending chunk-gen depth across all player loaders
++        // Paper start - per-chunk cross-seam watch epoch guard against stale async addReceivedChunk (F-001, S-002)
++        private final java.util.concurrent.ConcurrentHashMap<Long, Long> paper$crossSeamWatchEpochs =
++            new java.util.concurrent.ConcurrentHashMap<>();
++        private long paper$crossSeamWatchSeq;
++        // Paper end - per-chunk cross-seam watch epoch guard against stale async addReceivedChunk
+ 
+         private volatile boolean removed;
+ 
+@@ -642,11 +647,23 @@
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+             if (this.sentChunks.add(chunkKey)) {
++                this.paper$crossSeamWatchEpochs.remove(chunkKey);
+                 this.goldleaf$notifyNearbySentChunksChanged(chunkKey); // GoldLeaf - invalidate chunk isChunkTracked cache
+                 final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder realHolder =
+                     ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ);
+-                ((ChunkSystemChunkHolder)realHolder.vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
++                final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder)realHolder.vanillaChunkHolder;
++                if (!ch.moonrise$hasChunkBeenSent(this.player)) {
++                    ch.moonrise$addReceivedChunk(this.player);
++                } else {
++                    com.mojang.logging.LogUtils.getLogger().warn(
++                        "Healed duplicate received-chunk tracking for [{}, {}] in world '{}' for player {}",
++                        chunkX,
++                        chunkZ,
++                        ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.world),
++                        this.player.getScoreboardName()
++                    );
++                }
+ 
+                 final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+ 
+@@ -715,6 +732,7 @@
+         }
+ 
+         private void sendUnloadChunkRaw(final int chunkX, final int chunkZ) {
++            this.paper$crossSeamWatchEpochs.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+             PlatformHooks.get().onChunkUnWatch(this.world, new ChunkPos(chunkX, chunkZ), this.player);
+             // Note: Check PlayerChunkSender#dropChunk for other logic
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+@@ -1385,22 +1403,42 @@
+                             this.goldleaf$notifyNearbySentChunksChanged(pendingSend); // GoldLeaf - invalidate chunk isChunkTracked cache
+                             final int targetX = pendingSendX;
+                             final int targetZ = pendingSendZ;
+-                            final boolean alreadyOnClient = this.preservedClientChunks != null
+-                                && this.preservedClientChunks.remove(pendingSend);
+-                            if (alreadyOnClient && this.preservedClientChunks.isEmpty()) {
+-                                this.preservedClientChunks = null;
++                            boolean sentPacket = true;
++                            if (this.preservedClientChunks != null && this.preservedClientChunks.remove(pendingSend)) {
++                                if (this.preservedClientChunks.isEmpty()) {
++                                    this.preservedClientChunks = null;
++                                }
++                                if (this.paper$workingSetPager != null) {
++                                    this.paper$workingSetPager.clearRecalledDigest(pendingSend);
++                                }
++                                sentPacket = false;
++                            } else if (this.paper$workingSetPager != null
++                                && this.paper$workingSetPager.canSkipChunkPacketResend(pendingSend, chunk)) {
++                                sentPacket = false;
+                             }
+                             // Send the already-loaded FULL halo chunk immediately on the player's tick thread
+                             // so cross-seam chunks in non-ticking fenced remote sections never stall in
+                             // queueTickTaskQueue (avoiding void gaps and ReceivingLevelScreen stalls).
+-                            if (!alreadyOnClient && this.player.connection.isAcceptingMessages()) {
++                            if (sentPacket && this.player.connection.isAcceptingMessages()) {
+                                 PlayerChunkSender.sendChunk(this.player.connection, this.world, chunk);
+                             }
++                            if (this.paper$workingSetPager != null) {
++                                this.paper$workingSetPager.onServerChunkSent(
++                                    pendingSend,
++                                    chunk,
++                                    this.chunkTicketStage.get(pendingSend) == CHUNK_TICKET_STAGE_TICK
++                                );
++                            }
++                            final Long watchEpoch = Long.valueOf(++this.paper$crossSeamWatchSeq);
++                            this.paper$crossSeamWatchEpochs.put(pendingSend, watchEpoch);
+                             io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+                                 this.world,
+                                 targetX,
+                                 targetZ,
+                                 () -> {
++                                    if (!this.paper$crossSeamWatchEpochs.remove(pendingSend, watchEpoch)) {
++                                        return;
++                                    }
+                                     if (this.removed || !this.player.connection.isAcceptingMessages()) {
+                                         return;
+                                     }
+@@ -1587,7 +1625,7 @@
+             final boolean ghostViewEnabled = pager != null && pager.isGhostViewEnabled();
+             final boolean periodicDynamicSimRefresh =
+                 (tickViewDistance < configuredTickDistance || ghostViewEnabled)
+-                    && (this.world.getGameTime() % 20L) == 0L;
++                    && ((this.world.getGameTime() + this.id) % 20L) == 0L;
+             final boolean hasInvalidatedGhost = pager != null && pager.hasAnyInvalidatedGhost();
+             if (unchanged && !periodicDynamicSimRefresh && !hasInvalidatedGhost) {
+                 final boolean hasPendingWork = !this.loadQueue.isEmpty()
+@@ -1829,12 +1867,33 @@
+                                         )) {
+                                             final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
+                                             if (holder != null && holder.vanillaChunkHolder != null) {
++                                                this.paper$crossSeamWatchEpochs.remove(chunk);
+                                                 if (this.sentChunks.remove(chunk)) {
+                                                     this.goldleaf$notifyNearbySentChunksChanged(chunk); // GoldLeaf - invalidate chunk isChunkTracked cache
+                                                 }
+-                                                final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
+-                                                if (ch.moonrise$hasChunkBeenSent(this.player)) {
+-                                                    ch.moonrise$removeReceivedChunk(this.player);
++                                                if (TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++                                                    final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                                                    if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                                        ch.moonrise$removeReceivedChunk(this.player);
++                                                    }
++                                                } else {
++                                                    final int rx = chunkX;
++                                                    final int rz = chunkZ;
++                                                    io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                                                        this.world,
++                                                        rx,
++                                                        rz,
++                                                        () -> {
++                                                            final var h = ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler()
++                                                                .chunkHolderManager.getChunkHolder(rx, rz);
++                                                            if (h != null && h.vanillaChunkHolder != null) {
++                                                                final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) h.vanillaChunkHolder;
++                                                                if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                                                    ch.moonrise$removeReceivedChunk(this.player);
++                                                                }
++                                                            }
++                                                        }
++                                                    );
+                                                 }
+                                                 this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
+                                                 this.pushDelayedTicketOp(
+@@ -1919,6 +1978,7 @@
+                 throw new IllegalStateException("Removing removed player chunk loader");
+             }
+             this.removed = true;
++            this.paper$crossSeamWatchEpochs.clear();
+             if (this.paper$workingSetPager != null) {
+                 this.paper$workingSetPager.bumpSessionGen();
+             }

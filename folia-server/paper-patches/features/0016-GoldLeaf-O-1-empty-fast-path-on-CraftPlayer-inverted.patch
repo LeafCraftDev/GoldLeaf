@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:06:05 -0600
+Subject: [PATCH] GoldLeaf: O(1) empty fast-path on CraftPlayer
+ invertedVisibilityEntities
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index d66b85818207894e5fe7d95e00e5c5b32e070c84..5d03d4df80661e4b2df77c35ed7810202ab43c5f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -241,7 +241,55 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+     private long lastPlayed = 0;
+     private boolean hasPlayedBefore = false;
+     private final ConversationTracker conversationTracker = new ConversationTracker();
+-    private final Map<UUID, Set<WeakReference<Plugin>>> invertedVisibilityEntities = new java.util.concurrent.ConcurrentHashMap<>(); // Folia - region threading
++    // GoldLeaf start - O(1) isEmpty() ConcurrentHashMap avoiding ConcurrentHashMap.sumCount() on tracker hot path
++    private static final class FastEmptyConcurrentMap<K, V> extends java.util.concurrent.ConcurrentHashMap<K, V> {
++        private volatile boolean nonEmpty;
++
++        @Override
++        public boolean isEmpty() {
++            return !this.nonEmpty;
++        }
++
++        @Override
++        public V put(final K key, final V value) {
++            final V prev = super.put(key, value);
++            this.nonEmpty = true;
++            return prev;
++        }
++
++        @Override
++        public V putIfAbsent(final K key, final V value) {
++            final V prev = super.putIfAbsent(key, value);
++            this.nonEmpty = true;
++            return prev;
++        }
++
++        @Override
++        public V remove(final Object key) {
++            final V prev = super.remove(key);
++            if (prev != null) {
++                this.nonEmpty = !super.isEmpty();
++            }
++            return prev;
++        }
++
++        @Override
++        public boolean remove(final Object key, final Object value) {
++            final boolean removed = super.remove(key, value);
++            if (removed) {
++                this.nonEmpty = !super.isEmpty();
++            }
++            return removed;
++        }
++
++        @Override
++        public void clear() {
++            super.clear();
++            this.nonEmpty = false;
++        }
++    }
++    // GoldLeaf end - O(1) isEmpty() ConcurrentHashMap
++    private final Map<UUID, Set<WeakReference<Plugin>>> invertedVisibilityEntities = new FastEmptyConcurrentMap<>(); // Folia - region threading // GoldLeaf
+     private final Set<UUID> unlistedEntities = java.util.concurrent.ConcurrentHashMap.newKeySet(); // Paper - Add Listing API for Player // Folia - region threading
+     private static final Map<Plugin, WeakReference<Plugin>> pluginWeakReferences = java.util.Collections.synchronizedMap(new WeakHashMap<>()); // Folia - region threading
+     private int hash = 0;
+@@ -2224,7 +2272,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public boolean canSee(org.bukkit.entity.Entity entity) {
+-        return this.equals(entity) || entity.isVisibleByDefault() ^ this.invertedVisibilityEntities.containsKey(entity.getUniqueId()); // SPIGOT-7312: Can always see self
++        return this.equals(entity)
++            || entity.isVisibleByDefault() ^ (!this.invertedVisibilityEntities.isEmpty() && this.invertedVisibilityEntities.containsKey(entity.getUniqueId())); // SPIGOT-7312: Can always see self // GoldLeaf - O(1) empty fast-path
+     }
+ 
+     // GoldLeaf start - non-allocating vanish visibility helpers for ChunkMap tracker fast path
+@@ -2233,7 +2282,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+     }
+ 
+     public boolean goldleaf$canSeeByUuid(final UUID entityUuid, final boolean visibleByDefault) {
+-        return visibleByDefault ^ this.invertedVisibilityEntities.containsKey(entityUuid);
++        return visibleByDefault ^ (!this.invertedVisibilityEntities.isEmpty() && this.invertedVisibilityEntities.containsKey(entityUuid));
+     }
+     // GoldLeaf end - non-allocating vanish visibility helpers for ChunkMap tracker fast path
+ 
