@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:27:51 -0600
+Subject: [PATCH] Paper-Layer-1: avoid tick-thread sync chunk loads in
+ isInWall, updateFromNeighbourShapes, and StructureManager
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 605e4b12..91617af4 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1428,7 +1428,8 @@ public abstract class Entity
+             }
+ 
+             BlockPos effectPos = this.getOnPosLegacy();
+-            BlockState effectState = this.level().getBlockState(effectPos);
++            BlockState loadedEffectState = this.level().getBlockStateIfLoaded(effectPos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++            BlockState effectState = loadedEffectState != null ? loadedEffectState : Blocks.AIR.defaultBlockState();
+             if (this.isLocalInstanceAuthoritative()) {
+                 this.checkFallDamage(movement.y, this.onGround(), effectState, effectPos);
+             }
+@@ -1562,7 +1563,8 @@ public abstract class Entity
+         float movedDistance = (float)(clippedMovement.length() * 0.6F);
+         float horizontalMovedDistance = (float)(clippedMovement.horizontalDistance() * 0.6F);
+         BlockPos supportingPos = this.getOnPos();
+-        BlockState supportingState = this.level().getBlockState(supportingPos);
++        BlockState loadedSupportingState = this.level().getBlockStateIfLoaded(supportingPos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        BlockState supportingState = loadedSupportingState != null ? loadedSupportingState : Blocks.AIR.defaultBlockState();
+         boolean climbing = this.isStateClimbable(supportingState);
+         this.moveDist += climbing ? movedDistance : horizontalMovedDistance;
+         this.flyDist += movedDistance;
+@@ -3389,7 +3391,10 @@ public abstract class Entity
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+-                final net.minecraft.world.level.chunk.ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++                final net.minecraft.world.level.chunk.ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false); // Paper - avoid tick-thread sync chunk load in isInWall
++                if (chunk == null) {
++                    continue;
++                }
+                 final int sectionsLen = chunk.paper$getSectionCountRaw();
+ 
+                 for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
+@@ -6370,7 +6375,11 @@ public abstract class Entity
+ 
+     public BlockState getInBlockState() {
+         if (this.inBlockState == null) {
+-            this.inBlockState = this.level().getBlockState(this.blockPosition());
++            BlockState loaded = this.level().getBlockStateIfLoaded(this.blockPosition()); // Paper - avoid tick-thread sync chunk load on unloaded border
++            if (loaded == null) {
++                return Blocks.AIR.defaultBlockState();
++            }
++            this.inBlockState = loaded;
+         }
+ 
+         return this.inBlockState;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 85437499..dc77dd6a 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3185,7 +3185,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public void travel(final Vec3 input) {
+-        if (this.shouldTravelInFluid(this.level().getFluidState(this.blockPosition()))) {
++        final FluidState fluidState;
++        if (this.isInLiquid()) {
++            final FluidState loaded = this.level().getFluidIfLoaded(this.blockPosition()); // Paper - avoid tick-thread sync chunk load on unloaded borders
++            fluidState = loaded != null ? loaded : net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
++        } else {
++            fluidState = net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
++        }
++        if (this.shouldTravelInFluid(fluidState)) {
+             this.travelInFluid(input);
+         } else if (this.isFallFlying()) {
+             this.travelFallFlying(input);
+@@ -3224,9 +3231,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     private void travelInAir(final Vec3 input) {
+         BlockPos posBelow = this.getBlockPosBelowThatAffectsMyMovement();
+-        float blockFriction = this.onGround()
++        BlockState stateBelow = this.onGround() ? this.level().getBlockStateIfLoaded(posBelow) : null;
++        float blockFriction = stateBelow != null
+             ? computeModifiedFriction(
+-                this.level().getBlockState(posBelow).getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER)
++                stateBelow.getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER)
+             )
+             : 1.0F;
+         Vec3 movement = this.handleRelativeFrictionAndCalculateMovement(input, blockFriction);
+diff --git a/net/minecraft/world/level/SignalGetter.java b/net/minecraft/world/level/SignalGetter.java
+index 25cb99e7..19472a80 100644
+--- a/net/minecraft/world/level/SignalGetter.java
++++ b/net/minecraft/world/level/SignalGetter.java
+@@ -11,8 +11,16 @@ import net.minecraft.world.level.redstone.Redstone;
+ public interface SignalGetter extends BlockGetter {
+     Direction[] DIRECTIONS = Direction.values();
+ 
++    private BlockState getBlockStateIfLoadedForSignal(final BlockPos pos) {
++        if (this instanceof Level liveLevel) {
++            final BlockState loaded = liveLevel.getBlockStateIfLoaded(pos);
++            return loaded != null ? loaded : Blocks.AIR.defaultBlockState(); // Paper - avoid tick-thread sync chunk load on signal queries
++        }
++        return this.getBlockState(pos);
++    }
++
+     default int getDirectSignal(final BlockPos pos, final Direction direction) {
+-        return this.getBlockState(pos).getDirectSignal(this, pos, direction);
++        return this.getBlockStateIfLoadedForSignal(pos).getDirectSignal(this, pos, direction);
+     }
+ 
+     default int getDirectSignalTo(final BlockPos pos) {
+@@ -47,7 +55,7 @@ public interface SignalGetter extends BlockGetter {
+     }
+ 
+     default int getControlInputSignal(final BlockPos pos, final Direction direction, final boolean onlyDiodes) {
+-        BlockState blockState = this.getBlockState(pos);
++        BlockState blockState = this.getBlockStateIfLoadedForSignal(pos);
+         if (onlyDiodes) {
+             return DiodeBlock.isDiode(blockState) ? this.getDirectSignal(pos, direction) : Redstone.SIGNAL_MIN;
+         } else if (blockState.is(Blocks.REDSTONE_BLOCK)) {
+@@ -64,13 +72,13 @@ public interface SignalGetter extends BlockGetter {
+     }
+ 
+     default int getSignal(final BlockPos pos, final Direction direction) {
+-        BlockState state = this.getBlockState(pos);
++        BlockState state = this.getBlockStateIfLoadedForSignal(pos);
+         int signal = state.getSignal(this, pos, direction);
+         return state.isRedstoneConductor(this, pos) ? Math.max(signal, this.getDirectSignalTo(pos)) : signal;
+     }
+ 
+     default int getBestOwnOrNeighbourSignal(final BlockPos pos) {
+-        BlockState blockState = this.getBlockState(pos);
++        BlockState blockState = this.getBlockStateIfLoadedForSignal(pos);
+         return Math.max(this.getBestNeighborSignal(pos), blockState.isSignalSource() ? blockState.getOwnSignal(this, pos) : 0);
+     }
+ 
+diff --git a/net/minecraft/world/level/StructureManager.java b/net/minecraft/world/level/StructureManager.java
+index 8176d86d..6a665dcd 100644
+--- a/net/minecraft/world/level/StructureManager.java
++++ b/net/minecraft/world/level/StructureManager.java
+@@ -62,16 +62,32 @@ public class StructureManager {
+     }
+ 
+     public List<StructureStart> startsForStructure(final int sectionX, final int sectionZ, final Structure structure) {
+-        LongSet referencesForStructure = this.level.getChunk(sectionX, sectionZ, ChunkStatus.STRUCTURE_REFERENCES).getReferencesForStructure(structure);
++        final boolean liveTick = ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && this.level instanceof net.minecraft.server.level.ServerLevel;
++        final net.minecraft.world.level.chunk.ChunkAccess refChunk = liveTick
++            ? this.level.getChunk(sectionX, sectionZ, ChunkStatus.STRUCTURE_REFERENCES, false) // Paper - avoid tick-thread sync chunk load
++            : this.level.getChunk(sectionX, sectionZ, ChunkStatus.STRUCTURE_REFERENCES);
++        if (refChunk == null) {
++            return ImmutableList.of();
++        }
++        LongSet referencesForStructure = refChunk.getReferencesForStructure(structure);
+         Builder<StructureStart> result = ImmutableList.builder();
+         this.fillStartsForStructure(structure, referencesForStructure, result::add);
+         return result.build();
+     }
+ 
+     public void fillStartsForStructure(final Structure structure, final LongSet referencesForStructure, final Consumer<StructureStart> consumer) {
++        final boolean liveTick = ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && this.level instanceof net.minecraft.server.level.ServerLevel;
+         for (long key : referencesForStructure) {
+             ChunkPos chunkPos = ChunkPos.unpack(key);
+-            StructureStart start = this.getStartForStructure(structure, this.level.getChunk(chunkPos.x(), chunkPos.z(), ChunkStatus.STRUCTURE_STARTS));
++            final net.minecraft.world.level.chunk.ChunkAccess chunk = liveTick
++                ? this.level.getChunk(chunkPos.x(), chunkPos.z(), ChunkStatus.STRUCTURE_STARTS, false) // Paper - avoid tick-thread sync chunk load
++                : this.level.getChunk(chunkPos.x(), chunkPos.z(), ChunkStatus.STRUCTURE_STARTS);
++            if (chunk == null) {
++                continue;
++            }
++            StructureStart start = this.getStartForStructure(structure, chunk);
+             if (start != null && start.isValid()) {
+                 consumer.accept(start);
+             }
+diff --git a/net/minecraft/world/level/block/Block.java b/net/minecraft/world/level/block/Block.java
+index c0aab7a1..cb638f8c 100644
+--- a/net/minecraft/world/level/block/Block.java
++++ b/net/minecraft/world/level/block/Block.java
+@@ -217,7 +217,16 @@ public class Block extends BlockBehaviour implements ItemLike {
+ 
+         for (Direction direction : UPDATE_SHAPE_ORDER) {
+             neighbourPos.setWithOffset(pos, direction);
+-            newState = newState.updateShape(level, level, pos, direction, neighbourPos, level.getBlockState(neighbourPos), level.getRandom());
++            final BlockState neighbourState;
++            if (level instanceof net.minecraft.world.level.Level liveLevel) {
++                neighbourState = liveLevel.getBlockStateIfLoaded(neighbourPos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++                if (neighbourState == null) {
++                    continue;
++                }
++            } else {
++                neighbourState = level.getBlockState(neighbourPos);
++            }
++            newState = newState.updateShape(level, level, pos, direction, neighbourPos, neighbourState, level.getRandom());
+         }
+ 
+         return newState;
+diff --git a/net/minecraft/world/level/block/CoralBlock.java b/net/minecraft/world/level/block/CoralBlock.java
+index ff0a318f..a19c3b21 100644
+--- a/net/minecraft/world/level/block/CoralBlock.java
++++ b/net/minecraft/world/level/block/CoralBlock.java
+@@ -53,8 +53,18 @@ public class CoralBlock extends Block {
+     }
+ 
+     protected boolean scanForWater(final BlockGetter level, final BlockPos blockPos) {
++        final net.minecraft.world.level.Level liveLevel = level instanceof net.minecraft.world.level.Level ? (net.minecraft.world.level.Level) level : null;
+         for (Direction direction : Direction.values()) {
+-            FluidState fluidState = level.getFluidState(blockPos.relative(direction));
++            BlockPos neighbourPos = blockPos.relative(direction);
++            FluidState fluidState;
++            if (liveLevel != null) {
++                fluidState = liveLevel.getFluidIfLoaded(neighbourPos); // Paper - avoid tick-thread sync chunk load
++                if (fluidState == null) {
++                    return true;
++                }
++            } else {
++                fluidState = level.getFluidState(neighbourPos);
++            }
+             if (fluidState.is(FluidTags.WATER)) {
+                 return true;
+             }
+diff --git a/net/minecraft/world/level/block/LiquidBlock.java b/net/minecraft/world/level/block/LiquidBlock.java
+index 68f70d19..ce59b23d 100644
+--- a/net/minecraft/world/level/block/LiquidBlock.java
++++ b/net/minecraft/world/level/block/LiquidBlock.java
+@@ -220,7 +220,11 @@ public class LiquidBlock extends Block implements BucketPickup {
+ 
+             for (Direction direction : POSSIBLE_FLOW_DIRECTIONS) {
+                 BlockPos neighbourPos = pos.relative(direction.getOpposite());
+-                if (level.getFluidState(neighbourPos).is(FluidTags.WATER)) {
++                final FluidState neighbourFluid = level.getFluidIfLoaded(neighbourPos); // Paper - avoid tick-thread sync chunk load
++                if (neighbourFluid == null) {
++                    continue;
++                }
++                if (neighbourFluid.is(FluidTags.WATER)) {
+                     Block convertToBlock = level.getFluidState(pos).isSource() ? Blocks.OBSIDIAN : Blocks.COBBLESTONE;
+                     // CraftBukkit start
+                     if (org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockFormEvent(level, pos, convertToBlock.defaultBlockState(), Block.UPDATE_ALL)) {
+@@ -230,7 +234,8 @@ public class LiquidBlock extends Block implements BucketPickup {
+                     return false;
+                 }
+ 
+-                if (isOverSoulSoil && level.getBlockState(neighbourPos).is(Blocks.BLUE_ICE)) {
++                final BlockState neighbourBlock = level.getBlockStateIfLoaded(neighbourPos); // Paper - avoid tick-thread sync chunk load
++                if (isOverSoulSoil && neighbourBlock != null && neighbourBlock.is(Blocks.BLUE_ICE)) {
+                     // CraftBukkit start
+                     if (org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockFormEvent(level, pos, Blocks.BASALT.defaultBlockState(), Block.UPDATE_ALL)) {
+                         this.fizz(level, pos);
+diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
+index 98848423..038d7da7 100644
+--- a/net/minecraft/world/level/block/RedstoneWireBlock.java
++++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
+@@ -234,7 +234,15 @@ public class RedstoneWireBlock extends Block {
+ 
+     private RedstoneSide getConnectingSide(final BlockGetter level, final BlockPos pos, final Direction direction, final boolean canConnectUp) {
+         BlockPos relativePos = pos.relative(direction);
+-        BlockState relativeState = level.getBlockState(relativePos);
++        final BlockState relativeState;
++        if (level instanceof net.minecraft.world.level.Level liveLevel) {
++            relativeState = liveLevel.getBlockStateIfLoaded(relativePos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++            if (relativeState == null) {
++                return RedstoneSide.NONE;
++            }
++        } else {
++            relativeState = level.getBlockState(relativePos);
++        }
+         if (canConnectUp) {
+             boolean isPlaceableAbove = relativeState.getBlock() instanceof TrapDoorBlock || this.canSurviveOn(level, relativePos, relativeState);
+             if (isPlaceableAbove && shouldConnectTo(level, relativePos.above())) {
+@@ -348,7 +356,8 @@ public class RedstoneWireBlock extends Block {
+     }
+ 
+     private void checkCornerChangeAt(final Level level, final BlockPos pos) {
+-        if (level.getBlockState(pos).is(this)) {
++        BlockState state = level.getBlockStateIfLoaded(pos);
++        if (state != null && state.is(this)) {
+             level.updateNeighborsAt(pos, this);
+ 
+             for (Direction direction : Direction.values()) {
+@@ -401,7 +410,11 @@ public class RedstoneWireBlock extends Block {
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             BlockPos target = pos.relative(direction);
+-            if (level.getBlockState(target).isRedstoneConductor(level, target)) {
++            BlockState targetState = level.getBlockStateIfLoaded(target); // Paper - avoid tick-thread sync chunk load across unloaded borders
++            if (targetState == null) {
++                continue;
++            }
++            if (targetState.isRedstoneConductor(level, target)) {
+                 this.checkCornerChangeAt(level, target.above());
+             } else {
+                 this.checkCornerChangeAt(level, target.below());
+diff --git a/net/minecraft/world/level/block/StairBlock.java b/net/minecraft/world/level/block/StairBlock.java
+index 340013c4..ed0143ca 100644
+--- a/net/minecraft/world/level/block/StairBlock.java
++++ b/net/minecraft/world/level/block/StairBlock.java
+@@ -119,9 +119,11 @@ public class StairBlock extends Block implements SimpleWaterloggedBlock {
+     }
+ 
+     private static StairsShape getStairsShape(final BlockState state, final BlockGetter level, final BlockPos pos) {
++        final net.minecraft.world.level.Level liveLevel = level instanceof net.minecraft.world.level.Level ? (net.minecraft.world.level.Level) level : null;
+         Direction facing = state.getValue(FACING);
+-        BlockState behindState = level.getBlockState(pos.relative(facing));
+-        if (isStairs(behindState) && state.getValue(HALF) == behindState.getValue(HALF)) {
++        BlockPos behindPos = pos.relative(facing);
++        BlockState behindState = liveLevel != null ? liveLevel.getBlockStateIfLoaded(behindPos) : level.getBlockState(behindPos); // Paper - avoid tick-thread sync chunk load
++        if (behindState != null && isStairs(behindState) && state.getValue(HALF) == behindState.getValue(HALF)) {
+             Direction behindFacing = behindState.getValue(FACING);
+             if (behindFacing.getAxis() != state.getValue(FACING).getAxis() && canTakeShape(state, level, pos, behindFacing.getOpposite())) {
+                 if (behindFacing == facing.getCounterClockWise()) {
+@@ -132,8 +134,9 @@ public class StairBlock extends Block implements SimpleWaterloggedBlock {
+             }
+         }
+ 
+-        BlockState frontState = level.getBlockState(pos.relative(facing.getOpposite()));
+-        if (isStairs(frontState) && state.getValue(HALF) == frontState.getValue(HALF)) {
++        BlockPos frontPos = pos.relative(facing.getOpposite());
++        BlockState frontState = liveLevel != null ? liveLevel.getBlockStateIfLoaded(frontPos) : level.getBlockState(frontPos); // Paper - avoid tick-thread sync chunk load
++        if (frontState != null && isStairs(frontState) && state.getValue(HALF) == frontState.getValue(HALF)) {
+             Direction frontFacing = frontState.getValue(FACING);
+             if (frontFacing.getAxis() != state.getValue(FACING).getAxis() && canTakeShape(state, level, pos, frontFacing)) {
+                 if (frontFacing == facing.getCounterClockWise()) {
+@@ -148,8 +151,11 @@ public class StairBlock extends Block implements SimpleWaterloggedBlock {
+     }
+ 
+     private static boolean canTakeShape(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction neighbour) {
+-        BlockState neighborState = level.getBlockState(pos.relative(neighbour));
+-        return !isStairs(neighborState) || neighborState.getValue(FACING) != state.getValue(FACING) || neighborState.getValue(HALF) != state.getValue(HALF);
++        BlockPos neighbourPos = pos.relative(neighbour);
++        BlockState neighborState = level instanceof net.minecraft.world.level.Level liveLevel
++            ? liveLevel.getBlockStateIfLoaded(neighbourPos)
++            : level.getBlockState(neighbourPos); // Paper - avoid tick-thread sync chunk load
++        return neighborState == null || !isStairs(neighborState) || neighborState.getValue(FACING) != state.getValue(FACING) || neighborState.getValue(HALF) != state.getValue(HALF);
+     }
+ 
+     public static boolean isStairs(final BlockState state) {
+diff --git a/net/minecraft/world/level/block/SugarCaneBlock.java b/net/minecraft/world/level/block/SugarCaneBlock.java
+index b7bc0151..3c1959cd 100644
+--- a/net/minecraft/world/level/block/SugarCaneBlock.java
++++ b/net/minecraft/world/level/block/SugarCaneBlock.java
+@@ -88,10 +88,22 @@ public class SugarCaneBlock extends Block {
+ 
+         if (stateBelow.is(BlockTags.SUPPORTS_SUGAR_CANE)) {
+             BlockPos below = pos.below();
++            final net.minecraft.world.level.Level liveLevel = level instanceof net.minecraft.world.level.Level ? (net.minecraft.world.level.Level) level : null;
+ 
+             for (Direction direction : Direction.Plane.HORIZONTAL) {
+-                BlockState blockState = level.getBlockState(below.relative(direction));
+-                FluidState fluidState = level.getFluidState(below.relative(direction));
++                BlockPos adjacentPos = below.relative(direction);
++                BlockState blockState;
++                FluidState fluidState;
++                if (liveLevel != null) {
++                    blockState = liveLevel.getBlockStateIfLoaded(adjacentPos); // Paper - avoid tick-thread sync chunk load
++                    fluidState = liveLevel.getFluidIfLoaded(adjacentPos);
++                    if (blockState == null || fluidState == null) {
++                        return true;
++                    }
++                } else {
++                    blockState = level.getBlockState(adjacentPos);
++                    fluidState = level.getFluidState(adjacentPos);
++                }
+                 if (fluidState.is(FluidTags.SUPPORTS_SUGAR_CANE_ADJACENTLY) || blockState.is(BlockTags.SUPPORTS_SUGAR_CANE_ADJACENTLY)) {
+                     return true;
+                 }
+diff --git a/net/minecraft/world/level/material/FlowingFluid.java b/net/minecraft/world/level/material/FlowingFluid.java
+index 660a8785..3bb5244e 100644
+--- a/net/minecraft/world/level/material/FlowingFluid.java
++++ b/net/minecraft/world/level/material/FlowingFluid.java
+@@ -408,11 +408,12 @@ public abstract class FlowingFluid extends Fluid {
+ 
+     private int sourceNeighborCount(final LevelReader level, final BlockPos pos) {
+         int count = 0;
++        final Level liveLevel = level instanceof Level ? (Level) level : null;
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             BlockPos testPos = pos.relative(direction);
+-            FluidState testFluidState = level.getFluidState(testPos);
+-            if (this.isSourceBlockOfThisType(testFluidState)) {
++            FluidState testFluidState = liveLevel != null ? liveLevel.getFluidIfLoaded(testPos) : level.getFluidState(testPos); // Paper - avoid tick-thread sync chunk load
++            if (testFluidState != null && this.isSourceBlockOfThisType(testFluidState)) {
+                 count++;
+             }
+         }
+diff --git a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+index 01a3662c..6f256c90 100644
+--- a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
++++ b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+@@ -31,7 +31,10 @@ public abstract class RedstoneWireEvaluator {
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             BlockPos neighborPos = pos.relative(direction);
+-            BlockState neighborState = level.getBlockState(neighborPos);
++            BlockState neighborState = level.getBlockStateIfLoaded(neighborPos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++            if (neighborState == null) {
++                continue;
++            }
+             wireSignal = Math.max(wireSignal, this.getWireSignal(neighborPos, neighborState));
+             BlockPos abovePos = pos.above();
+             if (neighborState.isRedstoneConductor(level, neighborPos) && !level.getBlockState(abovePos).isRedstoneConductor(level, abovePos)) {

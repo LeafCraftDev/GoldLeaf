@@ -360,4 +360,239 @@ class SyntheticPlayerServiceTest {
         assertEquals(0, service.tickRepeatingActionsOnRegionThread(bot.uuid()));
         assertTrue(repeatingChanged.get() >= 5);
     }
+
+    @Test
+    void extendedSurvivalActionsValidateBoundsAndPreserveLegacyConstructor() {
+        // Legacy 8-arg constructor must remain binary/source compatible
+        final SyntheticPlayerAction legacy = new SyntheticPlayerAction(
+            SyntheticPlayerAction.Kind.LOOK, 45.0f, -10.0f, 0.0, 0.0, 0.0, 0, false
+        );
+        assertEquals(SyntheticPlayerAction.Kind.LOOK, legacy.kind());
+        assertEquals(45.0f, legacy.yaw(), 0.001f);
+
+        // New physics & survival primitives
+        final SyntheticPlayerAction steer = SyntheticPlayerAction.steer(1.0f, -0.5f, true, true, false);
+        assertEquals(SyntheticPlayerAction.Kind.STEER, steer.kind());
+        assertEquals(1.0f, steer.forward(), 0.001f);
+        assertEquals(-0.5f, steer.strafe(), 0.001f);
+        assertTrue(steer.jump());
+        assertTrue(steer.sprint());
+        assertFalse(steer.sneak());
+
+        final SyntheticPlayerAction dig = SyntheticPlayerAction.breakBlock(10, 64, -5);
+        assertEquals(SyntheticPlayerAction.Kind.BREAK_BLOCK, dig.kind());
+        assertEquals(10, dig.blockX());
+        assertEquals(64, dig.blockY());
+        assertEquals(-5, dig.blockZ());
+
+        final SyntheticPlayerAction useBlock = SyntheticPlayerAction.useOnBlock(10, 64, -5, 1);
+        assertEquals(SyntheticPlayerAction.Kind.USE_ON_BLOCK, useBlock.kind());
+        assertEquals(1, useBlock.faceOrdinal());
+
+        final SyntheticPlayerAction interact = SyntheticPlayerAction.interactEntity(42);
+        assertEquals(SyntheticPlayerAction.Kind.INTERACT_ENTITY, interact.kind());
+        assertEquals(42, interact.targetEntityId());
+
+        final SyntheticPlayerAction slot = SyntheticPlayerAction.selectSlot(3);
+        assertEquals(SyntheticPlayerAction.Kind.SELECT_SLOT, slot.kind());
+        assertEquals(3, slot.hotbarSlot());
+
+        final SyntheticPlayerAction itemSelect = SyntheticPlayerAction.selectItem("minecraft:stone_pickaxe");
+        assertEquals(SyntheticPlayerAction.Kind.SELECT_SLOT, itemSelect.kind());
+        assertEquals("minecraft:stone_pickaxe", itemSelect.textArg());
+
+        final SyntheticPlayerAction craft = SyntheticPlayerAction.craft("minecraft:crafting_table");
+        assertEquals(SyntheticPlayerAction.Kind.CRAFT, craft.kind());
+        assertEquals("minecraft:crafting_table", craft.textArg());
+
+        assertEquals(SyntheticPlayerAction.Kind.EAT, SyntheticPlayerAction.eat().kind());
+        assertEquals("offer iron_ingot", SyntheticPlayerAction.chat("offer iron_ingot").textArg());
+
+        // Fail-closed bounds checks (S-004)
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.steer(Float.NaN, 0.0f, false, false, false));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.steer(0.0f, Float.POSITIVE_INFINITY, false, false, false));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.selectSlot(-1));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.selectSlot(9));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.useOnBlock(0, 64, 0, -1));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.useOnBlock(0, 64, 0, 6));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.craft("   "));
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.chat("x".repeat(257)));
+    }
+
+    @Test
+    void controllerReceivesRegionTicksExecutesDirectActionsAndDetachesCleanly() throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.bots.enabled = true;
+        final SyntheticPlayerService service = new SyntheticPlayerService();
+        final List<SyntheticPlayerAction.Kind> executedKinds = new ArrayList<>();
+        final AtomicInteger controllerAttachEvents = new AtomicInteger();
+        final AtomicInteger controllerDetachCallbacks = new AtomicInteger();
+
+        service.setLifecycleBridge(new SyntheticPlayerService.LifecycleBridge() {
+            @Override
+            public void onAttach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onTeleport(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerHandle.PositionSnapshot target
+            ) {
+            }
+
+            @Override
+            public void onDetach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onAction(final SyntheticPlayerHandle handle, final SyntheticPlayerAction action) {
+                executedKinds.add(action.kind());
+            }
+
+            @Override
+            public void onControllerChanged(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerController controller
+            ) {
+                if (controller != null) {
+                    controllerAttachEvents.incrementAndGet();
+                }
+            }
+        });
+
+        final SyntheticPlayerHandle bot = service.spawn(
+            "ai_bot_1",
+            UUID.randomUUID(),
+            new SyntheticPlayerHandle.PositionSnapshot("world", 10.5, 64.0, -4.5, 0.0f, 0.0f),
+            false
+        ).get();
+        assertTrue(service.isSyntheticPlayer(bot.uuid()));
+        assertFalse(service.isSyntheticPlayer(UUID.randomUUID()));
+
+        final SyntheticPlayerController controller = new SyntheticPlayerController() {
+            @Override
+            public void onRegionTick(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerObservation obs,
+                final SyntheticPlayerActionSink actions
+            ) {
+                actions.execute(SyntheticPlayerAction.steer(1.0f, 0.0f, false, true, false));
+                actions.execute(SyntheticPlayerAction.look(90.0f, 5.0f));
+            }
+
+            @Override
+            public void onDetach(final SyntheticPlayerHandle handle) {
+                controllerDetachCallbacks.incrementAndGet();
+            }
+        };
+
+        service.setController(bot.uuid(), controller).get();
+        assertEquals(1, controllerAttachEvents.get());
+        assertEquals(controller, bot.controller());
+
+        final SyntheticPlayerObservation obs = SyntheticPlayerObservation.minimal(
+            100L, "world", 10.5, 64.0, -4.5, 0.0f, 0.0f
+        );
+        assertEquals(2, service.tickControllerOnRegionThread(bot.uuid(), obs));
+        assertEquals(1L, bot.controllerTickCount());
+        assertEquals(
+            List.of(SyntheticPlayerAction.Kind.STEER, SyntheticPlayerAction.Kind.LOOK),
+            executedKinds
+        );
+
+        // Despawn must detach controller idempotently (S-002)
+        assertTrue(service.despawn(bot.uuid()));
+        assertEquals(1, controllerDetachCallbacks.get());
+        assertEquals(0, service.tickControllerOnRegionThread(bot.uuid(), obs));
+        assertFalse(service.isSyntheticPlayer(bot.uuid()));
+    }
+
+    @Test
+    void visibleVoxelPatchEnforcesZeroXrayOcclusionRule() {
+        // 5x9x9 grid: center is (dy=2, dx=4, dz=4).
+        // Put a solid stone wall at dx=5 (all y, z) and diamond ore buried behind it at dx=6.
+        final int sy = 5;
+        final int sx = 9;
+        final int sz = 9;
+        final byte[] rawBlocks = new byte[sy * sx * sz];
+        final byte[] rawLight = new byte[sy * sx * sz];
+        final byte[] rawSky = new byte[sy * sx * sz];
+        final boolean[] rawTransparent = new boolean[sy * sx * sz];
+
+        // Fill everything as transparent air first
+        for (int i = 0; i < rawBlocks.length; i++) {
+            rawBlocks[i] = SyntheticPlayerObservation.VOXEL_AIR;
+            rawLight[i] = 15;
+            rawSky[i] = 1;
+            rawTransparent[i] = true;
+        }
+        // Solid stone wall completely separating dx >= 5 from dx <= 4
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                final int wallIdx = (y * sx + 5) * sz + z;
+                rawBlocks[wallIdx] = SyntheticPlayerObservation.VOXEL_STONE;
+                rawTransparent[wallIdx] = false;
+
+                final int behindIdx = (y * sx + 6) * sz + z;
+                rawBlocks[behindIdx] = SyntheticPlayerObservation.VOXEL_DIAMOND_ORE;
+                rawTransparent[behindIdx] = false;
+            }
+        }
+
+        final SyntheticPlayerObservation.VisibleVoxelPatch patch =
+            SyntheticPlayerObservation.VisibleVoxelPatch.fromRawWindow(
+                sy, sx, sz, rawBlocks, rawLight, rawSky, rawTransparent
+            );
+
+        // Wall at dx=5 is directly adjacent to reachable air at dx=4 -> MUST be visible
+        final int centerWallIdx = (2 * sx + 5) * sz + 4;
+        assertEquals(SyntheticPlayerObservation.VOXEL_STONE, patch.blockIds()[centerWallIdx]);
+
+        // Diamond ore at dx=6 is behind solid wall -> MUST be occluded (ZERO X-ray!)
+        final int hiddenDiamondIdx = (2 * sx + 6) * sz + 4;
+        assertEquals(SyntheticPlayerObservation.VOXEL_OCCLUDED, patch.blockIds()[hiddenDiamondIdx]);
+    }
+
+    @Test
+    void chunkLoaderRetentionMatchesAllowChunkLoadingFlag() {
+        final SyntheticPlayerHandle.PositionSnapshot pos =
+            new SyntheticPlayerHandle.PositionSnapshot("world", 0.5, 64.0, 0.5, 0.0f, 0.0f);
+        final SyntheticPlayerHandle noLoad = new SyntheticPlayerHandle(
+            SyntheticPlayerService.deterministicUuid("no_load_bot"), "no_load_bot", UUID.randomUUID(), false, pos
+        );
+        final SyntheticPlayerHandle yesLoad = new SyntheticPlayerHandle(
+            SyntheticPlayerService.deterministicUuid("yes_load_bot"), "yes_load_bot", UUID.randomUUID(), true, pos
+        );
+        assertFalse(FoliaSyntheticPlayerBridge.shouldRetainNativeChunkLoader(noLoad));
+        assertTrue(FoliaSyntheticPlayerBridge.shouldRetainNativeChunkLoader(yesLoad));
+    }
+
+    @Test
+    void survivalRecipesEnforceRealIngredientsWithoutFreeItems() {
+        final var recipe = SyntheticSurvivalRecipes.lookup("minecraft:crafting_table");
+        assertTrue(recipe != null, "crafting_table recipe must exist");
+        assertEquals(1, recipe.outputCount());
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:bedrock") == null, "Unobtainable items must not be craftable");
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:stone_pickaxe") != null);
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:bookshelf") != null);
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:enchanting_table") != null);
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:hopper") != null);
+        assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:piston") != null);
+    }
+
+    @Test
+    void loopbackOutboundSinkInterceptsKeepAlivePacketsWithoutTimeout() {
+        final List<Long> echoedIds = new ArrayList<>();
+        final io.netty.channel.embedded.EmbeddedChannel ch = new io.netty.channel.embedded.EmbeddedChannel(
+            new FoliaSyntheticPlayerBridge.LoopbackOutboundSink(null, echoedIds::add)
+        );
+        try {
+            ch.writeOutbound(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(987654321L));
+            ch.writeOutbound("arbitrary_non_keepalive");
+            assertEquals(List.of(987654321L), echoedIds);
+            assertEquals(0, ch.outboundMessages().size(), "Outbound sink must consume and release all packets");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
 }

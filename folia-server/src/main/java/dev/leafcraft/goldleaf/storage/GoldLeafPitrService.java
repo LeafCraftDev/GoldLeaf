@@ -11,12 +11,16 @@ import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.PitrConfig;
 import io.github.dailystruggle.anvil.pitr.LcpCompactor;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.CoordKey;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.EpochSnapshot;
+import io.github.dailystruggle.anvil.pitr.LcpEpochMap.MapEntry;
+import io.github.dailystruggle.anvil.pitr.LcpEpochMap.SkipKind;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,7 +60,103 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private static final String UNDO_EPOCHS_FILE_NAME = "undo-epochs.tsv";
     private static final int MAX_STAGED_CHUNKS = 8_192;
     private static final int MAX_ENROLLED_CHUNK_CACHE = 262_144;
+    private static final long MIN_STAGED_BYTES_WATERMARK = 16L << 20;
+    private static final long MAX_STAGED_BYTES_WATERMARK = 128L << 20;
     private static final GoldLeafPitrService GLOBAL = new GoldLeafPitrService();
+
+    private static final Comparator<ChunkKey> REGION_LOCALITY_ORDER = (a, b) -> {
+        final int worldCmp = a.worldId().compareTo(b.worldId());
+        if (worldCmp != 0) {
+            return worldCmp;
+        }
+        final int rxCmp = Integer.compare(a.chunkX() >> 5, b.chunkX() >> 5);
+        if (rxCmp != 0) {
+            return rxCmp;
+        }
+        final int rzCmp = Integer.compare(a.chunkZ() >> 5, b.chunkZ() >> 5);
+        if (rzCmp != 0) {
+            return rzCmp;
+        }
+        final int cxCmp = Integer.compare(a.chunkX(), b.chunkX());
+        return cxCmp != 0 ? cxCmp : Integer.compare(a.chunkZ(), b.chunkZ());
+    };
+
+    /**
+     * Memory-compact chunk voxel snapshot storing uniform sections as a single {@code int} state
+     * ID ({@code 4 B}) instead of dense {@code int[4096]} ({@code 16 KiB}), cutting idle/air-heavy
+     * staging footprint without lossy compression ({@code goldleaf-ADR-054}).
+     */
+    static final class CompactVoxelChunk {
+        private final int[] uniformStates;
+        private final int[] @Nullable [] nonUniformSections;
+        private final int estimatedBytes;
+
+        private CompactVoxelChunk(
+            final int[] uniformStates,
+            final int[] @Nullable [] nonUniformSections,
+            final int estimatedBytes
+        ) {
+            this.uniformStates = uniformStates;
+            this.nonUniformSections = nonUniformSections;
+            this.estimatedBytes = estimatedBytes;
+        }
+
+        static CompactVoxelChunk compress(final int[][] dense) {
+            final int count = dense.length;
+            final int[] uniform = new int[count];
+            final int[][] nonUniform = new int[count][];
+            int bytes = 48 + (count * 8);
+            for (int s = 0; s < count; s++) {
+                final int[] sec = dense[s];
+                if (sec == null || sec.length == 0) {
+                    uniform[s] = 0;
+                    continue;
+                }
+                final int first = sec[0];
+                boolean allSame = true;
+                for (int i = 1; i < sec.length; i++) {
+                    if (sec[i] != first) {
+                        allSame = false;
+                        break;
+                    }
+                }
+                if (allSame) {
+                    uniform[s] = first;
+                } else {
+                    uniform[s] = -1;
+                    nonUniform[s] = sec;
+                    bytes += 16 + (sec.length * 4);
+                }
+            }
+            return new CompactVoxelChunk(uniform, nonUniform, bytes);
+        }
+
+        int estimatedBytes() {
+            return this.estimatedBytes;
+        }
+
+        int[][] expand() {
+            final int count = this.uniformStates.length;
+            final int[][] out = new int[count][4096];
+            for (int s = 0; s < count; s++) {
+                final int[] nonUni = this.nonUniformSections[s];
+                if (nonUni != null) {
+                    System.arraycopy(nonUni, 0, out[s], 0, Math.min(4096, nonUni.length));
+                } else {
+                    final int state = this.uniformStates[s];
+                    if (state != 0) {
+                        Arrays.fill(out[s], state);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    static long computeStagedBytesWatermark(final long maxHeapBytes) {
+        final long sixth = Math.max(0L, maxHeapBytes) / 16L;
+        return Math.max(MIN_STAGED_BYTES_WATERMARK, Math.min(MAX_STAGED_BYTES_WATERMARK, sixth));
+    }
 
     /** Snapshot health and telemetry summary surfaced by {@code /goldleaf history status}. */
     public record StatusSummary(
@@ -135,8 +235,9 @@ public final class GoldLeafPitrService implements AutoCloseable {
     }
 
     private final Object engineLock = new Object();
-    private final ConcurrentHashMap<ChunkKey, int[][]> stagedVoxels = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<ChunkKey, int[][]> stagedFirstEditBaselines = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ChunkKey, CompactVoxelChunk> stagedVoxels = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ChunkKey, Boolean> stagedDirtyChunks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ChunkKey, CompactVoxelChunk> stagedFirstEditBaselines = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ChunkKey, Boolean> enrolledChunks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<LayerKey, Map<String, byte[]>> stagedLayerNbt = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> undoEpochIndex = new ConcurrentHashMap<>();
@@ -144,6 +245,8 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private final ConcurrentHashMap<Long, AtomicInteger> activeViewPins = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> lastWorldMetaFingerprint = new ConcurrentHashMap<>();
     private final AtomicLong stagedDrops = new AtomicLong();
+    private final AtomicLong stagedCompactBytes = new AtomicLong();
+    private final AtomicBoolean asyncPressureFlushPending = new AtomicBoolean(false);
     private final AtomicLong secDedRepairsTotal = new AtomicLong();
     private final AtomicLong quarantineFaultsTotal = new AtomicLong();
     private final AtomicLong hotChunksElidedTotal = new AtomicLong();
@@ -156,6 +259,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private volatile @Nullable LcpArchiveEngine engine;
     private volatile @Nullable ScheduledExecutorService scheduler;
     private volatile long latestCommittedEpochId = 0L;
+    private volatile @Nullable EpochSnapshot latestCommittedSnapshot;
     private volatile long lastMaterializedEpochWallMs = 0L;
     private volatile CachedArchiveStats cachedArchiveStats = CachedArchiveStats.EMPTY;
     private volatile @Nullable EpochCommitListener epochCommitListener;
@@ -290,9 +394,39 @@ public final class GoldLeafPitrService implements AutoCloseable {
         });
     }
 
+    /** Returns estimated retained heap bytes across compact in-memory staged voxel snapshots. */
+    public long stagedCompactBytes() {
+        return Math.max(0L, this.stagedCompactBytes.get());
+    }
+
+    /**
+     * Records a dirty chunk coordinate already persisted in {@code .lca} so the periodic PITR
+     * worker reads and encodes it once in region-grouped batch order without retaining uncompressed
+     * {@code int[24][4096]} arrays on heap between epochs ({@code goldleaf-ADR-054}, {@code S-005}).
+     */
+    public boolean stageDirtyChunkOffTick(
+        final String worldId,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        if (!this.active || worldId == null) {
+            return false;
+        }
+        final ChunkKey key = new ChunkKey(worldId, chunkX, chunkZ);
+        if (this.stagedDirtyChunks.containsKey(key)) {
+            return true;
+        }
+        if (this.stagedDirtyChunks.size() + this.stagedVoxels.size() >= MAX_STAGED_CHUNKS) {
+            this.stagedDrops.incrementAndGet();
+            return false;
+        }
+        this.stagedDirtyChunks.put(key, Boolean.TRUE);
+        return true;
+    }
+
     /**
      * Non-blocking post-flush tap invoked strictly on off-tick I/O workers ({@code S-005}).
-     * Coalesces intra-epoch writes per chunk so transient churn collapses before hitting disk.
+     * Coalesces intra-epoch writes per chunk in compact uniform-section form before hitting disk.
      */
     public boolean stageChunkVoxelsOffTick(
         final String worldId,
@@ -304,12 +438,43 @@ public final class GoldLeafPitrService implements AutoCloseable {
             return false;
         }
         final ChunkKey key = new ChunkKey(worldId, chunkX, chunkZ);
-        if (!this.stagedVoxels.containsKey(key) && this.stagedVoxels.size() >= MAX_STAGED_CHUNKS) {
+        if (!this.stagedVoxels.containsKey(key)
+            && (this.stagedVoxels.size() + this.stagedDirtyChunks.size()) >= MAX_STAGED_CHUNKS) {
             this.stagedDrops.incrementAndGet();
             return false;
         }
-        this.stagedVoxels.put(key, sections);
+        final CompactVoxelChunk compact = CompactVoxelChunk.compress(sections);
+        final CompactVoxelChunk prev = this.stagedVoxels.put(key, compact);
+        this.stagedDirtyChunks.remove(key);
+        final long delta = compact.estimatedBytes() - (prev != null ? prev.estimatedBytes() : 0L);
+        if (delta != 0L) {
+            this.stagedCompactBytes.addAndGet(delta);
+        }
+        maybeSchedulePressureFlush();
         return true;
+    }
+
+    private void maybeSchedulePressureFlush() {
+        final long watermark = computeStagedBytesWatermark(Runtime.getRuntime().maxMemory());
+        if (this.stagedCompactBytes.get() < watermark) {
+            return;
+        }
+        final ScheduledExecutorService exec = this.scheduler;
+        if (exec == null || !this.active || !this.asyncPressureFlushPending.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            exec.execute(() -> {
+                try {
+                    scheduledFlushAndCompactSafe();
+                } finally {
+                    this.asyncPressureFlushPending.set(false);
+                }
+            });
+        } catch (final RuntimeException ex) {
+            this.asyncPressureFlushPending.set(false);
+            LOGGER.warn("[GoldLeaf-PITR S-004] Failed scheduling pressure flush", ex);
+        }
     }
 
     /** Stages Layer 1..3 lossless dictionary-coded NBT payloads (block entities, entities, poi, playerdata). */
@@ -509,6 +674,22 @@ public final class GoldLeafPitrService implements AutoCloseable {
         if (latestId <= 0L) {
             return false;
         }
+        final EpochSnapshot latestSnap = this.latestCommittedSnapshot;
+        if (latestSnap != null
+            && latestSnap.epochId() >= latestId
+            && latestSnap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF
+            && latestSnap.baseEpochId() <= 0L) {
+            final int rx = Math.floorDiv(chunkX, 32);
+            final int rz = Math.floorDiv(chunkZ, 32);
+            final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
+            final CoordKey coordKey = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
+            final MapEntry direct = latestSnap.entries().get(coordKey);
+            if (direct != null && !direct.isTombstone()) {
+                markChunkEnrolled(key);
+                return true;
+            }
+            return false;
+        }
         synchronized (this.engineLock) {
             final LcpArchiveEngine eng = this.engine;
             if (!this.active || eng == null || this.latestCommittedEpochId <= 0L) {
@@ -576,7 +757,66 @@ public final class GoldLeafPitrService implements AutoCloseable {
             this.stagedDrops.incrementAndGet();
             return false;
         }
-        return this.stagedFirstEditBaselines.putIfAbsent(key, preMutationSections) == null;
+        final CompactVoxelChunk compact = CompactVoxelChunk.compress(preMutationSections);
+        if (this.stagedFirstEditBaselines.putIfAbsent(key, compact) == null) {
+            this.stagedCompactBytes.addAndGet(compact.estimatedBytes());
+            maybeSchedulePressureFlush();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Drains and commits pending dirty {@code .lca} chunk keys belonging to {@code worldId} before
+     * that world's {@link LcaRegionStorageProvider} closes during server shutdown ({@code S-002},
+     * {@code S-005}).
+     */
+    public int flushDirtyChunksForWorldOffTick(
+        final String worldId,
+        final LcpArchiveEngine.BaseChunkVoxelProvider provider
+    ) {
+        if (!this.active || worldId == null || provider == null || this.stagedDirtyChunks.isEmpty()) {
+            return 0;
+        }
+        final List<ChunkKey> keys = new ArrayList<>();
+        for (final ChunkKey key : List.copyOf(this.stagedDirtyChunks.keySet())) {
+            if (worldId.equals(key.worldId()) && this.stagedDirtyChunks.remove(key) != null) {
+                keys.add(key);
+            }
+        }
+        if (keys.isEmpty()) {
+            return 0;
+        }
+        keys.sort(REGION_LOCALITY_ORDER);
+        synchronized (this.engineLock) {
+            final LcpArchiveEngine eng = this.engine;
+            if (!this.active || eng == null) {
+                return 0;
+            }
+            int committedCount = 0;
+            try {
+                final LcpArchiveEngine.EpochBuilder builder = eng.beginEpoch(System.currentTimeMillis(), EpochTier.HOT);
+                for (final ChunkKey key : keys) {
+                    final int[][] sections = provider.readLiveChunkVoxels(key.worldId(), key.chunkX(), key.chunkZ());
+                    if (sections != null) {
+                        builder.putChunkVoxels(key.worldId(), key.chunkX(), key.chunkZ(), sections);
+                        markChunkEnrolled(key);
+                        committedCount++;
+                    }
+                }
+                if (committedCount > 0) {
+                    final EpochSnapshot committed = builder.commit();
+                    this.lastMaterializedEpochWallMs = Math.max(
+                        this.lastMaterializedEpochWallMs,
+                        committed.wallTimeMillis()
+                    );
+                    recordCommittedEpochLocked(committed);
+                }
+            } catch (final IOException ex) {
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed draining dirty PITR chunks for closing world {}", worldId, ex);
+            }
+            return committedCount;
+        }
     }
 
     /**
@@ -625,24 +865,34 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 return null;
             }
             if (this.stagedVoxels.isEmpty()
+                && this.stagedDirtyChunks.isEmpty()
                 && this.stagedFirstEditBaselines.isEmpty()
                 && this.stagedLayerNbt.isEmpty()) {
                 return null;
             }
-            final Map<ChunkKey, int[][]> firstEditBatch = new LinkedHashMap<>();
+            final Map<ChunkKey, CompactVoxelChunk> firstEditBatch = new LinkedHashMap<>();
             for (final ChunkKey key : List.copyOf(this.stagedFirstEditBaselines.keySet())) {
-                final int[][] sec = this.stagedFirstEditBaselines.remove(key);
+                final CompactVoxelChunk sec = this.stagedFirstEditBaselines.remove(key);
                 if (sec != null) {
+                    this.stagedCompactBytes.addAndGet(-sec.estimatedBytes());
                     firstEditBatch.put(key, sec);
                 }
             }
-            final Map<ChunkKey, int[][]> voxelBatch = new LinkedHashMap<>();
+            final Map<ChunkKey, CompactVoxelChunk> voxelBatch = new LinkedHashMap<>();
             for (final ChunkKey key : List.copyOf(this.stagedVoxels.keySet())) {
-                final int[][] sec = this.stagedVoxels.remove(key);
+                final CompactVoxelChunk sec = this.stagedVoxels.remove(key);
                 if (sec != null) {
+                    this.stagedCompactBytes.addAndGet(-sec.estimatedBytes());
                     voxelBatch.put(key, sec);
                 }
             }
+            final List<ChunkKey> dirtyKeys = new ArrayList<>();
+            for (final ChunkKey key : List.copyOf(this.stagedDirtyChunks.keySet())) {
+                if (this.stagedDirtyChunks.remove(key) != null && !voxelBatch.containsKey(key)) {
+                    dirtyKeys.add(key);
+                }
+            }
+            dirtyKeys.sort(REGION_LOCALITY_ORDER);
             final Map<LayerKey, Map<String, byte[]>> nbtBatch = new LinkedHashMap<>();
             for (final LayerKey key : List.copyOf(this.stagedLayerNbt.keySet())) {
                 final Map<String, byte[]> data = this.stagedLayerNbt.remove(key);
@@ -650,7 +900,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
                     nbtBatch.put(key, data);
                 }
             }
-            if (firstEditBatch.isEmpty() && voxelBatch.isEmpty() && nbtBatch.isEmpty()) {
+            if (firstEditBatch.isEmpty() && voxelBatch.isEmpty() && dirtyKeys.isEmpty() && nbtBatch.isEmpty()) {
                 return null;
             }
 
@@ -661,9 +911,9 @@ public final class GoldLeafPitrService implements AutoCloseable {
                     baseBuilder.withAnchorTick(currentAuditTick - 1L);
                 }
                 boolean enrolledAny = false;
-                for (final Map.Entry<ChunkKey, int[][]> e : firstEditBatch.entrySet()) {
+                for (final Map.Entry<ChunkKey, CompactVoxelChunk> e : firstEditBatch.entrySet()) {
                     if (baseBuilder.putCopyOnFirstEditBaselineIfUnenrolled(
-                        e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue()
+                        e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue().expand()
                     )) {
                         markChunkEnrolled(e.getKey());
                         enrolledAny = true;
@@ -676,7 +926,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 }
             }
 
-            if (voxelBatch.isEmpty() && nbtBatch.isEmpty()) {
+            if (voxelBatch.isEmpty() && dirtyKeys.isEmpty() && nbtBatch.isEmpty()) {
                 return this.latestCommittedEpochId > 0L ? eng.loadEpoch(this.latestCommittedEpochId) : null;
             }
 
@@ -703,27 +953,39 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 builder.withAnchorTick(currentAuditTick);
             }
             int elidedInThisEpoch = 0;
-            for (final Map.Entry<ChunkKey, int[][]> e : voxelBatch.entrySet()) {
+            boolean wroteAnyVoxelChunk = false;
+            for (final Map.Entry<ChunkKey, CompactVoxelChunk> e : voxelBatch.entrySet()) {
                 final ChunkKey ck = e.getKey();
-                final int[][] sections = e.getValue();
-                boolean elided = false;
-                if (elisionEnabled && prevSnap != null && builder.hasChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ())) {
-                    final long prevRootId = eng.resolveChunkRootId(prevSnap, ck.worldId(), ck.chunkX(), ck.chunkZ());
-                    if (prevRootId > 0L) {
-                        final int[][] prevSections = eng.checkoutChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), prevSnap);
-                        if (io.github.dailystruggle.anvil.recovery.CrossPlaneRecoveryEngine.shouldElideHotChunk(
-                            prevSections, sections, true, maxElisionVoxels
-                        )) {
-                            builder.putChunkVoxelsElidedToAudit(ck.worldId(), ck.chunkX(), ck.chunkZ(), currentAuditTick);
-                            this.hotChunksElidedTotal.incrementAndGet();
-                            elidedInThisEpoch++;
-                            elided = true;
-                        }
-                    }
+                final int[][] sections = e.getValue().expand();
+                wroteAnyVoxelChunk = true;
+                if (putOrElideVoxelChunkLocked(
+                    eng, builder, prevSnap, ck, sections, elisionEnabled, maxElisionVoxels, currentAuditTick
+                )) {
+                    elidedInThisEpoch++;
                 }
-                if (!elided) {
-                    builder.putChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), sections);
-                    markChunkEnrolled(ck);
+            }
+            final LcpArchiveEngine.BaseChunkVoxelProvider baseProvider = this.liveBaseChunkProvider;
+            if (!dirtyKeys.isEmpty() && baseProvider != null) {
+                for (final ChunkKey ck : dirtyKeys) {
+                    final int[][] sections;
+                    try {
+                        sections = baseProvider.readLiveChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ());
+                    } catch (final IOException ex) {
+                        LOGGER.warn(
+                            "[GoldLeaf-PITR S-004] Failed reading dirty .lca chunk {} ({},{}) during epoch flush",
+                            ck.worldId(), ck.chunkX(), ck.chunkZ(), ex
+                        );
+                        continue;
+                    }
+                    if (sections == null) {
+                        continue;
+                    }
+                    wroteAnyVoxelChunk = true;
+                    if (putOrElideVoxelChunkLocked(
+                        eng, builder, prevSnap, ck, sections, elisionEnabled, maxElisionVoxels, currentAuditTick
+                    )) {
+                        elidedInThisEpoch++;
+                    }
                 }
             }
             final EpochSnapshot prevLayerSnap = !nbtBatch.isEmpty() && this.latestCommittedEpochId > 0L
@@ -746,8 +1008,11 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 }
                 builder.putLayerNbt(k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), payload);
             }
+            if (!wroteAnyVoxelChunk && nbtBatch.isEmpty()) {
+                return this.latestCommittedEpochId > 0L ? eng.loadEpoch(this.latestCommittedEpochId) : null;
+            }
             final EpochSnapshot committed = builder.commit();
-            if (elidedInThisEpoch == 0 && !voxelBatch.isEmpty()) {
+            if (elidedInThisEpoch == 0 && wroteAnyVoxelChunk) {
                 this.lastMaterializedEpochWallMs = Math.max(this.lastMaterializedEpochWallMs, wallTimeMillis);
             }
             if (currentAuditTick >= 0L) {
@@ -756,6 +1021,34 @@ public final class GoldLeafPitrService implements AutoCloseable {
             recordCommittedEpochLocked(committed);
             return committed;
         }
+    }
+
+    private boolean putOrElideVoxelChunkLocked(
+        final LcpArchiveEngine eng,
+        final LcpArchiveEngine.EpochBuilder builder,
+        final @Nullable EpochSnapshot prevSnap,
+        final ChunkKey ck,
+        final int[][] sections,
+        final boolean elisionEnabled,
+        final int maxElisionVoxels,
+        final long currentAuditTick
+    ) throws IOException {
+        if (elisionEnabled && prevSnap != null && builder.hasChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ())) {
+            final long prevRootId = eng.resolveChunkRootId(prevSnap, ck.worldId(), ck.chunkX(), ck.chunkZ());
+            if (prevRootId > 0L) {
+                final int[][] prevSections = eng.checkoutChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), prevSnap);
+                if (io.github.dailystruggle.anvil.recovery.CrossPlaneRecoveryEngine.shouldElideHotChunk(
+                    prevSections, sections, true, maxElisionVoxels
+                )) {
+                    builder.putChunkVoxelsElidedToAudit(ck.worldId(), ck.chunkX(), ck.chunkZ(), currentAuditTick);
+                    this.hotChunksElidedTotal.incrementAndGet();
+                    return true;
+                }
+            }
+        }
+        builder.putChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), sections);
+        markChunkEnrolled(ck);
+        return false;
     }
 
     /**
@@ -1109,7 +1402,8 @@ public final class GoldLeafPitrService implements AutoCloseable {
         if (!this.active || worldId == null) {
             return null;
         }
-        return this.stagedVoxels.get(new ChunkKey(worldId, chunkX, chunkZ));
+        final CompactVoxelChunk compact = this.stagedVoxels.get(new ChunkKey(worldId, chunkX, chunkZ));
+        return compact != null ? compact.expand() : null;
     }
 
     /** Reference-counted epoch pin protecting an open {@code TemporalWorldView} from compaction ({@code S-002}). */
@@ -1203,10 +1497,11 @@ public final class GoldLeafPitrService implements AutoCloseable {
         final Path root = this.archiveRoot;
         final GoldLeafConfig.History.Snapshots cfg = this.activeConfig;
         final long capBytes = cfg != null ? (long) cfg.maxArchiveGb * 1024L * 1024L * 1024L : 0L;
+        final long totalStaged = (long) this.stagedVoxels.size() + this.stagedDirtyChunks.size();
         if (!this.active || root == null) {
             return new StatusSummary(
                 this.activeMode, false, root, 0, 0L, capBytes, 0L, 0L,
-                this.stagedVoxels.size(), this.stagedDrops.get(),
+                totalStaged, this.stagedDrops.get(),
                 this.secDedRepairsTotal.get(), this.quarantineFaultsTotal.get()
             );
         }
@@ -1220,7 +1515,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
             capBytes,
             stats.oldestWallTimeMs(),
             stats.newestWallTimeMs(),
-            this.stagedVoxels.size(),
+            totalStaged,
             this.stagedDrops.get(),
             this.secDedRepairsTotal.get(),
             this.quarantineFaultsTotal.get()
@@ -1264,9 +1559,9 @@ public final class GoldLeafPitrService implements AutoCloseable {
                             Math.max(0L, System.currentTimeMillis() - 1L), EpochTier.HOT
                         );
                         boolean enrolledAny = false;
-                        for (final Map.Entry<ChunkKey, int[][]> e : this.stagedFirstEditBaselines.entrySet()) {
+                        for (final Map.Entry<ChunkKey, CompactVoxelChunk> e : this.stagedFirstEditBaselines.entrySet()) {
                             if (baseBuilder.putCopyOnFirstEditBaselineIfUnenrolled(
-                                e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue()
+                                e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue().expand()
                             )) {
                                 enrolledAny = true;
                             }
@@ -1275,22 +1570,45 @@ public final class GoldLeafPitrService implements AutoCloseable {
                             baseBuilder.commit();
                         }
                     }
-                    if (!this.stagedVoxels.isEmpty() || !this.stagedLayerNbt.isEmpty()) {
+                    if (!this.stagedVoxels.isEmpty() || !this.stagedDirtyChunks.isEmpty() || !this.stagedLayerNbt.isEmpty()) {
                         final LcpArchiveEngine.EpochBuilder b = eng.beginEpoch(System.currentTimeMillis(), EpochTier.HOT);
-                        for (final Map.Entry<ChunkKey, int[][]> e : this.stagedVoxels.entrySet()) {
-                            b.putChunkVoxels(e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue());
+                        boolean hasData = false;
+                        for (final Map.Entry<ChunkKey, CompactVoxelChunk> e : this.stagedVoxels.entrySet()) {
+                            b.putChunkVoxels(e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue().expand());
+                            hasData = true;
+                        }
+                        final LcpArchiveEngine.BaseChunkVoxelProvider baseProvider = this.liveBaseChunkProvider;
+                        if (baseProvider != null && !this.stagedDirtyChunks.isEmpty()) {
+                            final List<ChunkKey> remaining = new ArrayList<>(this.stagedDirtyChunks.keySet());
+                            remaining.sort(REGION_LOCALITY_ORDER);
+                            for (final ChunkKey ck : remaining) {
+                                if (this.stagedVoxels.containsKey(ck)) {
+                                    continue;
+                                }
+                                final int[][] sections = baseProvider.readLiveChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ());
+                                if (sections != null) {
+                                    b.putChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), sections);
+                                    hasData = true;
+                                }
+                            }
                         }
                         for (final Map.Entry<LayerKey, Map<String, byte[]>> e : this.stagedLayerNbt.entrySet()) {
                             final LayerKey k = e.getKey();
                             b.putLayerNbt(k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), e.getValue());
+                            hasData = true;
                         }
-                        b.commit();
+                        if (hasData) {
+                            b.commit();
+                        }
                     }
                 } catch (final IOException ex) {
                     LOGGER.warn("[GoldLeaf-PITR S-004] Shutdown final epoch flush failed", ex);
                 } finally {
                     this.stagedVoxels.clear();
+                    this.stagedDirtyChunks.clear();
                     this.stagedFirstEditBaselines.clear();
+                    this.stagedCompactBytes.set(0L);
+                    this.asyncPressureFlushPending.set(false);
                     this.enrolledChunks.clear();
                     this.stagedLayerNbt.clear();
                     this.epochAuditTicks.clear();
@@ -1305,6 +1623,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
         }
         this.archiveRoot = null;
         this.activeConfig = null;
+        this.latestCommittedSnapshot = null;
         this.latestCommittedEpochId = 0L;
         this.lastMaterializedEpochWallMs = 0L;
         this.cachedArchiveStats = CachedArchiveStats.EMPTY;
@@ -1315,6 +1634,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private void recordCommittedEpochLocked(final EpochSnapshot committed) {
         final long committedEpochId = committed.epochId();
         final long previousEpochId = this.latestCommittedEpochId;
+        this.latestCommittedSnapshot = committed;
         this.latestCommittedEpochId = committedEpochId;
         final CachedArchiveStats prev = this.cachedArchiveStats;
         final long wallMs = committed.wallTimeMillis();
@@ -1348,13 +1668,17 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 oldest = first.wallTimeMillis();
                 if (ids.size() == 1) {
                     newest = oldest;
+                    this.latestCommittedSnapshot = first;
                 } else {
                     final EpochSnapshot last = eng.loadEpoch(ids.get(ids.size() - 1));
                     if (last.secDedRepairsOnLoad() > 0) {
                         this.secDedRepairsTotal.addAndGet(last.secDedRepairsOnLoad());
                     }
                     newest = last.wallTimeMillis();
+                    this.latestCommittedSnapshot = last;
                 }
+            } else {
+                this.latestCommittedSnapshot = null;
             }
             this.cachedArchiveStats = new CachedArchiveStats(count, safeDirectorySizeBytes(root), oldest, newest);
         } catch (final IOException ex) {

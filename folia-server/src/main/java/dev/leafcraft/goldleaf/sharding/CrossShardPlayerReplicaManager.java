@@ -825,7 +825,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             && !replica.isRemoved()
             && replica.isShardReplica
             && TickThread.isTickThreadFor(replica)) {
-            replica.isShardReplica = false;
+            // Keep replica.isShardReplica=true until ServerLevel#promoteReplicaPlayer re-adds the
+            // player to NearbyPlayers; otherwise PrepareSpawnTask's player.load()/snapTo() across
+            // a chunk boundary invokes NearbyPlayers#tickPlayer before addPlayer (GLF-7).
             replica.shardReplicaOwner = null;
             replica.wasPromotedFromShardReplica = true;
             replica.resetDisconnectedState();

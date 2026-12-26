@@ -379,10 +379,10 @@ index e6bc06c19e5fc6ce0ef74a004deab3497485606f..6ee520422df577cb51f4197124aff3c5
                          if (start.isValid() && start.getBoundingBox().intersects(targetBlockX, targetBlockZ, targetBlockX + 15, targetBlockZ + 15)) {
                              structureManager.addReferenceForStructure(start.getStructure(), sourceChunkKey, centerChunk);
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 292331f220062563fb06b74b80bdf76788bdde0d..51563afad7a7581bbdd71eceb94880f8d7fa1184 100644
+index 46aca2c20d49457495561e2ba0aa224495342274..46e080caa7dfde53d68cff7fe7024ffaf01e0d32 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
-@@ -684,6 +684,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -454,6 +454,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          if (leaseGroup != null) {
              this.goldleaf$setOffHeapLeaseGroup(leaseGroup);
          }

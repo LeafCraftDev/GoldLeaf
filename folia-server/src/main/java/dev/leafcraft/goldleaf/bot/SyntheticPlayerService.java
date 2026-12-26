@@ -27,10 +27,10 @@ import org.slf4j.LoggerFactory;
  *   <li><strong>Hard quotas:</strong> Enforces {@code bots.max-total} and
  *       {@code bots.max-per-player} atomically.</li>
  *   <li><strong>Region-owned dispatch ({@code F-001}..{@code F-003}):</strong> All spawns,
- *       teleports, actions, and despawns execute through {@link RegionDispatcher}.</li>
+ *       teleports, actions, controllers, and despawns execute through {@link RegionDispatcher}.</li>
  *   <li><strong>Zero resource leaks ({@code S-002}):</strong> {@link #despawn(UUID)},
- *       {@link #onOwnerQuit(UUID)}, and {@link #shutdownAll()} release all active handles and
- *       chunk-loader/ticket hooks idempotently.</li>
+ *       {@link #onOwnerQuit(UUID)}, and {@link #shutdownAll()} release all active handles,
+ *       controllers, and chunk-loader/ticket hooks idempotently.</li>
  * </ul>
  * </p>
  */
@@ -47,6 +47,15 @@ public final class SyntheticPlayerService {
     @FunctionalInterface
     public interface RegionDispatcher {
         void executeOnRegion(String worldName, int chunkX, int chunkZ, Runnable task);
+    }
+
+    /**
+     * Optional callback for synthetic player chat / trade-bus messages without flooding global
+     * server chat at high bot densities.
+     */
+    @FunctionalInterface
+    public interface ChatListener {
+        void onBotChat(SyntheticPlayerHandle handle, String message);
     }
 
     /**
@@ -72,6 +81,12 @@ public final class SyntheticPlayerService {
 
         default void onStopAllRepeatingActions(final SyntheticPlayerHandle handle) {
         }
+
+        default void onControllerChanged(
+            final SyntheticPlayerHandle handle,
+            final @Nullable SyntheticPlayerController controller
+        ) {
+        }
     }
 
     private final ConcurrentHashMap<UUID, SyntheticPlayerHandle> activeByUuid = new ConcurrentHashMap<>();
@@ -79,6 +94,7 @@ public final class SyntheticPlayerService {
     private final ConcurrentHashMap<UUID, AtomicInteger> ownerCounts = new ConcurrentHashMap<>();
     private volatile RegionDispatcher regionDispatcher = (world, chunkX, chunkZ, task) -> task.run();
     private volatile @Nullable LifecycleBridge lifecycleBridge;
+    private volatile @Nullable ChatListener chatListener;
 
     public static SyntheticPlayerService global() {
         return GLOBAL;
@@ -101,15 +117,31 @@ public final class SyntheticPlayerService {
         this.lifecycleBridge = bridge;
     }
 
+    public @Nullable LifecycleBridge lifecycleBridge() {
+        return this.lifecycleBridge;
+    }
+
+    public void setChatListener(final @Nullable ChatListener listener) {
+        this.chatListener = listener;
+    }
+
+    public @Nullable ChatListener chatListener() {
+        return this.chatListener;
+    }
+
     public int activeCount() {
         return this.activeByUuid.size();
+    }
+
+    public boolean isSyntheticPlayer(final @Nullable UUID uuid) {
+        return uuid != null && this.activeByUuid.containsKey(uuid);
     }
 
     public Collection<SyntheticPlayerHandle> activeHandles() {
         return Collections.unmodifiableCollection(this.activeByUuid.values());
     }
 
-    public @Nullable SyntheticPlayerHandle get(final UUID syntheticUuid) {
+    public @Nullable SyntheticPlayerHandle get(final @Nullable UUID syntheticUuid) {
         return syntheticUuid == null ? null : this.activeByUuid.get(syntheticUuid);
     }
 
@@ -196,6 +228,107 @@ public final class SyntheticPlayerService {
             future.completeExceptionally(t);
         }
         return future;
+    }
+
+    /**
+     * Installs or removes a region-owned per-tick {@link SyntheticPlayerController} on the bot's
+     * owning region thread ({@code F-001}..{@code F-003}, {@code S-002}).
+     */
+    public CompletableFuture<Void> setController(
+        final UUID syntheticUuid,
+        final @Nullable SyntheticPlayerController controller
+    ) {
+        Objects.requireNonNull(syntheticUuid, "syntheticUuid");
+        final SyntheticPlayerHandle handle = this.activeByUuid.get(syntheticUuid);
+        if (handle == null || !handle.isActive()) {
+            throw new IllegalStateException("Synthetic player not active: " + syntheticUuid);
+        }
+        final SyntheticPlayerHandle.PositionSnapshot pos = handle.positionSnapshot();
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        try {
+            this.regionDispatcher.executeOnRegion(
+                pos.worldName(),
+                (int) Math.floor(pos.x()) >> 4,
+                (int) Math.floor(pos.z()) >> 4,
+                () -> {
+                    try {
+                        if (!handle.isActive()) {
+                            future.completeExceptionally(
+                                new IllegalStateException("Synthetic player despawned before controller attach")
+                            );
+                            return;
+                        }
+                        final SyntheticPlayerController prev = handle.swapController(controller);
+                        if (prev != null && prev != controller) {
+                            safeDetachController(prev, handle);
+                        }
+                        final LifecycleBridge bridge = this.lifecycleBridge;
+                        if (bridge != null) {
+                            bridge.onControllerChanged(handle, controller);
+                        }
+                        future.complete(null);
+                    } catch (final Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("Failed updating controller for synthetic player '{}'", handle.name(), t);
+                        future.completeExceptionally(t);
+                    }
+                }
+            );
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("Failed scheduling controller update for synthetic player '{}'", handle.name(), t);
+            future.completeExceptionally(t);
+        }
+        return future;
+    }
+
+    /**
+     * Executes one region-thread controller tick directly (for headless unit tests and direct
+     * region bridges) without allocating futures or cross-thread tasks.
+     */
+    public int tickControllerOnRegionThread(
+        final @Nullable UUID syntheticUuid,
+        final SyntheticPlayerObservation observation
+    ) {
+        Objects.requireNonNull(observation, "observation");
+        if (syntheticUuid == null) {
+            return 0;
+        }
+        final SyntheticPlayerHandle handle = this.activeByUuid.get(syntheticUuid);
+        if (handle == null || !handle.isActive()) {
+            return 0;
+        }
+        final SyntheticPlayerController controller = handle.controller();
+        if (controller == null) {
+            return 0;
+        }
+        final LifecycleBridge bridge = this.lifecycleBridge;
+        final int[] count = new int[1];
+        try {
+            controller.onRegionTick(handle, observation, action -> {
+                if (!handle.isActive() || action == null) {
+                    return false;
+                }
+                handle.applyActionDirectly(action);
+                if (bridge != null) {
+                    bridge.onAction(handle, action);
+                }
+                count[0]++;
+                return true;
+            });
+            handle.recordControllerTick();
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            handle.recordActionFailure();
+            LOGGER.warn("[GoldLeaf-Bot S-004] Controller tick error for synthetic player '{}'", handle.name(), t);
+        }
+        return count[0];
     }
 
     /**
@@ -389,8 +522,8 @@ public final class SyntheticPlayerService {
     }
 
     /**
-     * Idempotently despawns a synthetic player and releases all chunk-loader / ticket hooks
-     * ({@code S-002}).
+     * Idempotently despawns a synthetic player and releases all controllers and chunk-loader /
+     * ticket hooks ({@code S-002}).
      */
     public boolean despawn(final UUID syntheticUuid) {
         if (syntheticUuid == null) {
@@ -444,6 +577,10 @@ public final class SyntheticPlayerService {
         if (!handle.markDespawned()) {
             return false;
         }
+        final SyntheticPlayerController detachedController = handle.swapController(null);
+        if (detachedController != null) {
+            safeDetachController(detachedController, handle);
+        }
         synchronized (this) {
             this.activeByUuid.remove(handle.uuid(), handle);
             this.activeNameToUuid.remove(handle.name().toLowerCase(java.util.Locale.ROOT), handle.uuid());
@@ -462,6 +599,7 @@ public final class SyntheticPlayerService {
                     (int) Math.floor(pos.z()) >> 4,
                     () -> {
                         try {
+                            bridge.onControllerChanged(handle, null);
                             bridge.onDetach(handle);
                         } catch (final Throwable t) {
                             LOGGER.warn("Error detaching synthetic player '{}' on region thread", handle.name(), t);
@@ -473,5 +611,19 @@ public final class SyntheticPlayerService {
             }
         }
         return true;
+    }
+
+    private static void safeDetachController(
+        final SyntheticPlayerController controller,
+        final SyntheticPlayerHandle handle
+    ) {
+        try {
+            controller.onDetach(handle);
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("[GoldLeaf-Bot S-004] Error in controller onDetach for '{}'", handle.name(), t);
+        }
     }
 }

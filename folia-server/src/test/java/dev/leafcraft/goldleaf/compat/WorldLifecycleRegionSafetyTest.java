@@ -153,4 +153,27 @@ final class WorldLifecycleRegionSafetyTest {
         assertTrue(storageClosed.get());
         assertTrue(deregistered.get());
     }
+
+    @Test
+    void createWorldPatchPreloadsSpawnChunkWithNonPersistentCooldownTicket() throws Exception {
+        final String rel = "paper-patches/features/0027-GoldLeaf-preload-spawn-chunk-on-createWorld.patch";
+        java.nio.file.Path resolved = null;
+        for (java.nio.file.Path dir = java.nio.file.Path.of("").toAbsolutePath(); dir != null; dir = dir.getParent()) {
+            final java.nio.file.Path direct = dir.resolve(rel);
+            if (java.nio.file.Files.isRegularFile(direct)) {
+                resolved = direct;
+                break;
+            }
+            final java.nio.file.Path nested = dir.resolve("folia-server").resolve(rel);
+            if (java.nio.file.Files.isRegularFile(nested)) {
+                resolved = nested;
+                break;
+            }
+        }
+        assertNotNull(resolved, "Expected CraftServer createWorld preload patch (" + rel + ") under repo root");
+        final String content = java.nio.file.Files.readString(resolved);
+        assertTrue(content.contains("scheduleChunkLoad("), "createWorld must preload spawn chunk to ChunkStatus.FULL");
+        assertTrue(content.contains("UNLOAD_COOLDOWN"), "spawn preload must use non-persistent UNLOAD_COOLDOWN ticket (S-002)");
+        assertFalse(content.contains("TicketType.PORTAL"), "must not attach persistent PORTAL tickets during createWorld");
+    }
 }

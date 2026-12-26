@@ -12,14 +12,16 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Region-owned handle representing a live synthetic player / bot ({@code goldleaf-ADR-015}).
  *
  * <p>Exposes explicit synthetic identity ({@link #isSyntheticPlayer()} == {@code true}),
  * deterministic UUID, chunk-loading flag, queued region-thread actions, Carpet-style repeating
- * action schedules, and an idempotent lifecycle state so despawn / owner-quit cleanup never leaks
- * chunk tickets or scheduled tasks ({@code S-002}).</p>
+ * action schedules, an optional region-tick {@link SyntheticPlayerController}, and an idempotent
+ * lifecycle state so despawn / owner-quit cleanup never leaks chunk tickets or scheduled tasks
+ * ({@code S-002}). Holds zero live {@code World} or {@code Chunk} references.</p>
  */
 public final class SyntheticPlayerHandle {
 
@@ -52,6 +54,9 @@ public final class SyntheticPlayerHandle {
     private final AtomicReference<PositionSnapshot> position;
     private final AtomicBoolean active = new AtomicBoolean(true);
     private final AtomicLong executedActions = new AtomicLong();
+    private final AtomicLong controllerTicks = new AtomicLong();
+    private final AtomicLong actionFailures = new AtomicLong();
+    private final AtomicReference<@Nullable SyntheticPlayerController> controller = new AtomicReference<>();
     private final ConcurrentLinkedQueue<SyntheticPlayerAction> pendingActions = new ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<SyntheticPlayerAction.Kind, RepeatingState> repeatingActions =
         new ConcurrentHashMap<>();
@@ -102,12 +107,36 @@ public final class SyntheticPlayerHandle {
         return this.executedActions.get();
     }
 
+    public long controllerTickCount() {
+        return this.controllerTicks.get();
+    }
+
+    public long actionFailureCount() {
+        return this.actionFailures.get();
+    }
+
     public int pendingActionCount() {
         return this.pendingActions.size();
     }
 
     public int activeRepeatingActionCount() {
         return this.repeatingActions.size();
+    }
+
+    public @Nullable SyntheticPlayerController controller() {
+        return this.controller.get();
+    }
+
+    @Nullable SyntheticPlayerController swapController(final @Nullable SyntheticPlayerController next) {
+        return this.controller.getAndSet(next);
+    }
+
+    void recordControllerTick() {
+        this.controllerTicks.incrementAndGet();
+    }
+
+    void recordActionFailure() {
+        this.actionFailures.incrementAndGet();
     }
 
     public Map<SyntheticPlayerAction.Kind, SyntheticPlayerAction> activeRepeatingActions() {
@@ -141,6 +170,12 @@ public final class SyntheticPlayerHandle {
     }
 
     void recordRepeatingActionExecution() {
+        this.executedActions.incrementAndGet();
+    }
+
+    void applyActionDirectly(final SyntheticPlayerAction action) {
+        Objects.requireNonNull(action, "action");
+        applyAction(action);
         this.executedActions.incrementAndGet();
     }
 
@@ -223,7 +258,8 @@ public final class SyntheticPlayerHandle {
                 cur.yaw(),
                 cur.pitch()
             ));
-            case ATTACK, USE_ITEM, SNEAK, SPRINT, DROP_STACK -> {
+            case ATTACK, USE_ITEM, SNEAK, SPRINT, DROP_STACK, STEER, BREAK_BLOCK,
+                USE_ON_BLOCK, INTERACT_ENTITY, SELECT_SLOT, CRAFT, EAT, CHAT -> {
                 // Region-thread action hook executed on the owning region tick
             }
         }

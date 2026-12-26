@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:59:18 -0600
+Subject: [PATCH] GoldLeaf: preload spawn chunk on createWorld
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index ac8ba4d3ee41dc2baa4f57dcbaad229619075a23..31f1a9b91da4594597f88ca51f630d7695cbdfc9 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1400,6 +1400,43 @@ public final class CraftServer implements Server {
+ 
+         this.getServer().prepareLevel(serverLevel);
+ 
++        // GoldLeaf start - preload spawn chunk on createWorld so post-create safe-spawn probes
++        // read live terrain instead of unloaded AIR (goldleaf-ADR-044, COMPAT-03, S-002, S-005)
++        final net.minecraft.core.BlockPos spawnPos = serverLevel.serverLevelData.getRespawnData().pos();
++        final int spawnChunkX = spawnPos.getX() >> 4;
++        final int spawnChunkZ = spawnPos.getZ() >> 4;
++        final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler =
++            ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel) serverLevel).moonrise$getChunkTaskScheduler();
++        if (!chunkTaskScheduler.hasShutdown()) {
++            chunkTaskScheduler.chunkHolderManager.addTicketAtLevel(
++                ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager.UNLOAD_COOLDOWN,
++                spawnChunkX,
++                spawnChunkZ,
++                net.minecraft.server.level.ChunkLevel.FULL_CHUNK_LEVEL,
++                null
++            );
++            final java.util.concurrent.CompletableFuture<net.minecraft.world.level.chunk.ChunkAccess> spawnLoad =
++                new java.util.concurrent.CompletableFuture<>();
++            chunkTaskScheduler.scheduleChunkLoad(
++                spawnChunkX,
++                spawnChunkZ,
++                net.minecraft.world.level.chunk.status.ChunkStatus.FULL,
++                true,
++                ca.spottedleaf.concurrentutil.util.Priority.BLOCKING,
++                spawnLoad::complete
++            );
++            try {
++                spawnLoad.join();
++            } catch (final java.util.concurrent.CompletionException ex) {
++                this.getLogger().log(
++                    Level.WARNING,
++                    "Failed to preload spawn chunk (" + spawnChunkX + "," + spawnChunkZ + ") for world '" + name + "'",
++                    ex
++                );
++            }
++        }
++        // GoldLeaf end - preload spawn chunk on createWorld
++
+         return serverLevel.getWorld();
+     }
+ 

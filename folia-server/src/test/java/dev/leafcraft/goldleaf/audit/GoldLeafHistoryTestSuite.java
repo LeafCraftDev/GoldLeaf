@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.audit;
 
 import dev.leafcraft.goldleaf.diagnostics.GoldLeafHistoryCommandTest;
 import dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodecTest;
+import dev.leafcraft.goldleaf.storage.GoldLeafPitrDirtyStagingTest;
 import dev.leafcraft.goldleaf.storage.GoldLeafPitrRestoreCoordinatorTest;
 import dev.leafcraft.goldleaf.storage.StorageDaemonHistoryIpcClientTest;
 import org.junit.platform.suite.api.SelectClasses;
@@ -17,6 +18,7 @@ import org.junit.platform.suite.api.Suite;
  */
 @Suite
 @SelectClasses({
+    GoldLeafPitrDirtyStagingTest.class,
     GoldLeafPitrRestoreCoordinatorTest.class,
     GoldLeafAuditRuntimeTest.class,
     GoldLeafHistoryCommandTest.class,
