@@ -126,7 +126,7 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
-@@ -240,7 +_,1066 @@
+@@ -240,7 +_,1071 @@
      })
  }
  
@@ -1149,13 +1149,16 @@
 +        include("libgoldleaf_native.dylib", "libgoldleaf_worldgen_vanilla.dylib")
 +        into("META-INF/native/macos-$hostArchNorm")
 +    }
++    // Prefer freshly built host natives > cross-compiled natives > checked-in prebuilt fallbacks.
 +    from(goldLeafAarch64NativeOutDir) {
 +        include("libgoldleaf_native.so", "libgoldleaf_worldgen_vanilla.so")
 +        into("META-INF/native/linux-aarch64")
++        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 +    }
 +    from(layout.projectDirectory.dir("native/prebuilt/linux-aarch64")) {
 +        include("*.so")
 +        into("META-INF/native/linux-aarch64")
++        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 +    }
 +    from(goldLeafNativeOutDir) {
 +        include("goldleaf_native.dll", "goldleaf_worldgen_vanilla.dll")
@@ -1164,10 +1167,12 @@
 +    from(goldLeafWinNativeOutDir) {
 +        include("goldleaf_native.dll", "goldleaf_worldgen_vanilla.dll")
 +        into("META-INF/native/windows-x86_64")
++        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 +    }
 +    from(layout.projectDirectory.dir("native/prebuilt/windows-x86_64")) {
 +        include("*.dll")
 +        into("META-INF/native/windows-x86_64")
++        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 +    }
 +    // Bundle portable C11 sources so unrecognized architectures (arm64, riscv64, macOS) can compile on first launch.
 +    from(layout.projectDirectory.dir("native")) {
