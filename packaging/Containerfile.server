@@ -10,7 +10,9 @@ FROM eclipse-temurin:25-jre-noble
 
 ARG GOLDLEAF_JAR_SRC=goldleaf-26.3.jar
 
-RUN groupadd --system --gid 1000 goldleaf \
+RUN if existing_user="$(getent passwd 1000 | cut -d: -f1)" && [ -n "$existing_user" ]; then userdel -r "$existing_user"; fi \
+    && if existing_group="$(getent group 1000 | cut -d: -f1)" && [ -n "$existing_group" ]; then groupdel "$existing_group"; fi \
+    && groupadd --system --gid 1000 goldleaf \
     && useradd --system --uid 1000 --gid goldleaf --home-dir /data --shell /usr/sbin/nologin goldleaf \
     && mkdir -p /opt/goldleaf /data \
     && chown -R goldleaf:goldleaf /opt/goldleaf /data
