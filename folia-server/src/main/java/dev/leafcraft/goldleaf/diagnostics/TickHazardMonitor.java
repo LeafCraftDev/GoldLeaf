@@ -4,9 +4,11 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
@@ -58,16 +60,59 @@ public final class TickHazardMonitor {
     ) {
     }
 
+    private record DiagnosticLogEvent(
+        String message,
+        boolean warnLevel
+    ) {
+    }
+
+    private static final class RateLimitBucket {
+        private final AtomicBoolean firstLogged = new AtomicBoolean(false);
+        private final AtomicLong lastLoggedNanos = new AtomicLong(Long.MIN_VALUE);
+        private final LongAdder suppressedSinceLastLog = new LongAdder();
+
+        long tryAcquirePermit(final long nowNanos) {
+            if (this.firstLogged.compareAndSet(false, true)) {
+                this.lastLoggedNanos.set(nowNanos);
+                return 0L;
+            }
+            final long prev = this.lastLoggedNanos.get();
+            if (nowNanos - prev < RATE_LIMIT_WINDOW_NANOS) {
+                this.suppressedSinceLastLog.increment();
+                return -1L;
+            }
+            if (this.lastLoggedNanos.compareAndSet(prev, nowNanos)) {
+                return this.suppressedSinceLastLog.sumThenReset();
+            }
+            this.suppressedSinceLastLog.increment();
+            return -1L;
+        }
+
+        void reset() {
+            this.firstLogged.set(false);
+            this.lastLoggedNanos.set(Long.MIN_VALUE);
+            this.suppressedSinceLastLog.reset();
+        }
+    }
+
     private static final Logger LOGGER = LoggerFactory.getLogger(TickHazardMonitor.class);
     private static final StackWalker CALLER_WALKER = StackWalker.getInstance();
     private static final int MAX_BLAME_STACK_FRAMES = 16;
     private static final int BLAME_QUEUE_CAPACITY = 64;
+    private static final int MAX_RATE_LIMIT_KEYS = 128;
+    private static final long RATE_LIMIT_WINDOW_NANOS = 60_000_000_000L;
     private static final ArrayBlockingQueue<WrongRegionBlameEvent> BLAME_QUEUE =
         new ArrayBlockingQueue<>(BLAME_QUEUE_CAPACITY);
     private static final AtomicBoolean BLAME_WORKER_STARTED = new AtomicBoolean(false);
     private static final ArrayBlockingQueue<String> HAZARD_LOG_QUEUE =
         new ArrayBlockingQueue<>(BLAME_QUEUE_CAPACITY);
     private static final AtomicBoolean HAZARD_LOG_WORKER_STARTED = new AtomicBoolean(false);
+    private static final ArrayBlockingQueue<DiagnosticLogEvent> DIAGNOSTIC_LOG_QUEUE =
+        new ArrayBlockingQueue<>(BLAME_QUEUE_CAPACITY);
+    private static final AtomicBoolean DIAGNOSTIC_LOG_WORKER_STARTED = new AtomicBoolean(false);
+    private static final ConcurrentHashMap<String, RateLimitBucket> RATE_LIMIT_BUCKETS =
+        new ConcurrentHashMap<>();
+    private static final RateLimitBucket OVERFLOW_RATE_LIMIT_BUCKET = new RateLimitBucket();
 
     private static final CopyOnWriteArrayList<TickHazardListener> LISTENERS = new CopyOnWriteArrayList<>();
     private static final LongAdder SYNC_CHUNK_LOADS = new LongAdder();
@@ -82,6 +127,7 @@ public final class TickHazardMonitor {
     private static volatile @Nullable ClassOwnerResolver classOwnerResolver;
     private static volatile @Nullable Consumer<WrongRegionBlame> blameObserverForTest;
     private static volatile @Nullable Consumer<String> hazardLogObserverForTest;
+    private static volatile @Nullable Consumer<String> diagnosticLogObserverForTest;
 
     private TickHazardMonitor() {
     }
@@ -103,6 +149,10 @@ public final class TickHazardMonitor {
 
     static void setHazardLogObserverForTest(final @Nullable Consumer<String> observer) {
         hazardLogObserverForTest = observer;
+    }
+
+    static void setDiagnosticLogObserverForTest(final @Nullable Consumer<String> observer) {
+        diagnosticLogObserverForTest = observer;
     }
 
     /**
@@ -176,6 +226,8 @@ public final class TickHazardMonitor {
         COMPAT_BLOCKING_CALLS.reset();
         LOCALITY_IMPLICIT_READS.reset();
         LOCALITY_AUTO_ROUTED_MUTATIONS.reset();
+        RATE_LIMIT_BUCKETS.clear();
+        OVERFLOW_RATE_LIMIT_BUCKET.reset();
     }
 
     /**
@@ -220,26 +272,72 @@ public final class TickHazardMonitor {
 
     public static void recordCompatBlockingCall(final String apiName, final @Nullable String callerClass) {
         COMPAT_BLOCKING_CALLS.increment();
-        if (hazardHooksActive) {
-            final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
-            LOGGER.warn("COMPAT_BLOCKING_CALL: {} invoked on tick thread by {}", apiName, resolved);
+        if (!hazardHooksActive) {
+            return;
         }
+        final long suppressed = tryAcquireRateLimitPermit("COMPAT_BLOCKING_CALL", apiName);
+        if (suppressed < 0L) {
+            return;
+        }
+        final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
+        final String suffix = suppressed > 0L ? " (suppressed=" + suppressed + ")" : "";
+        enqueueDiagnosticLog(
+            "COMPAT_BLOCKING_CALL: " + apiName + " invoked on tick thread by " + resolved + suffix,
+            true
+        );
     }
 
     public static void recordLocalityImplicitRead(final String apiName, final @Nullable String callerClass) {
         LOCALITY_IMPLICIT_READS.increment();
-        if (hazardHooksActive) {
-            final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
-            LOGGER.info("LOCALITY_IMPLICIT_READ: {} called off-region by {}", apiName, resolved);
+        if (!hazardHooksActive) {
+            return;
         }
+        final long suppressed = tryAcquireRateLimitPermit("LOCALITY_IMPLICIT_READ", apiName);
+        if (suppressed < 0L) {
+            return;
+        }
+        final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
+        final String suffix = suppressed > 0L ? " (suppressed=" + suppressed + ")" : "";
+        enqueueDiagnosticLog(
+            "LOCALITY_IMPLICIT_READ: " + apiName + " called off-region by " + resolved + suffix,
+            false
+        );
     }
 
     public static void recordLocalityAutoRoutedMutation(final String apiName, final @Nullable String callerClass) {
         LOCALITY_AUTO_ROUTED_MUTATIONS.increment();
-        if (hazardHooksActive) {
-            final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
-            LOGGER.info("LOCALITY_AUTO_ROUTED_MUTATION: {} called off-region by {}", apiName, resolved);
+        if (!hazardHooksActive) {
+            return;
         }
+        final long suppressed = tryAcquireRateLimitPermit("LOCALITY_AUTO_ROUTED_MUTATION", apiName);
+        if (suppressed < 0L) {
+            return;
+        }
+        final String resolved = callerClass != null ? callerClass : resolveExternalCallerClass();
+        final String suffix = suppressed > 0L ? " (suppressed=" + suppressed + ")" : "";
+        enqueueDiagnosticLog(
+            "LOCALITY_AUTO_ROUTED_MUTATION: " + apiName + " called off-region by " + resolved + suffix,
+            false
+        );
+    }
+
+    private static long tryAcquireRateLimitPermit(final String kind, final @Nullable String apiName) {
+        final String key = kind + ":" + (apiName != null ? apiName : "unknown");
+        RateLimitBucket bucket = RATE_LIMIT_BUCKETS.get(key);
+        if (bucket == null) {
+            if (RATE_LIMIT_BUCKETS.size() >= MAX_RATE_LIMIT_KEYS) {
+                bucket = OVERFLOW_RATE_LIMIT_BUCKET;
+            } else {
+                final RateLimitBucket candidate = new RateLimitBucket();
+                final RateLimitBucket existing = RATE_LIMIT_BUCKETS.putIfAbsent(key, candidate);
+                bucket = existing != null ? existing : candidate;
+                if (existing == null && RATE_LIMIT_BUCKETS.size() > MAX_RATE_LIMIT_KEYS) {
+                    RATE_LIMIT_BUCKETS.remove(key, candidate);
+                    bucket = OVERFLOW_RATE_LIMIT_BUCKET;
+                }
+            }
+        }
+        return bucket.tryAcquirePermit(System.nanoTime());
     }
 
     public static void recordSyncChunkLoad(
@@ -460,6 +558,49 @@ public final class TickHazardMonitor {
                 }
             } catch (final Throwable t) {
                 LOGGER.warn("GoldLeaf tick-hazard log worker fault while emitting hazard event", t);
+            }
+        }
+    }
+
+    private static void enqueueDiagnosticLog(final String message, final boolean warnLevel) {
+        if (DIAGNOSTIC_LOG_QUEUE.offer(new DiagnosticLogEvent(message, warnLevel))) {
+            ensureDiagnosticLogWorkerStarted();
+        }
+    }
+
+    private static void ensureDiagnosticLogWorkerStarted() {
+        if (!DIAGNOSTIC_LOG_WORKER_STARTED.compareAndSet(false, true)) {
+            return;
+        }
+        final Thread worker = new Thread(
+            TickHazardMonitor::runDiagnosticLogWorkerLoop,
+            "GoldLeaf-TickDiagnostic-LogWorker"
+        );
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static void runDiagnosticLogWorkerLoop() {
+        while (!Thread.currentThread().isInterrupted()) {
+            final DiagnosticLogEvent event;
+            try {
+                event = DIAGNOSTIC_LOG_QUEUE.take();
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            try {
+                if (event.warnLevel()) {
+                    LOGGER.warn("{}", event.message());
+                } else {
+                    LOGGER.info("{}", event.message());
+                }
+                final Consumer<String> observer = diagnosticLogObserverForTest;
+                if (observer != null) {
+                    observer.accept(event.message());
+                }
+            } catch (final Throwable t) {
+                LOGGER.warn("GoldLeaf tick-diagnostic log worker fault while emitting throttled event", t);
             }
         }
     }

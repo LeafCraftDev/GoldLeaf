@@ -90,6 +90,9 @@ public final class SyntheticSurvivalRecipes {
         register(m, "minecraft:diamond_sword", 1, ing("minecraft:diamond", 2), ing("minecraft:stick", 1));
         register(m, "minecraft:bucket", 1, ing("minecraft:iron_ingot", 3));
         register(m, "minecraft:shears", 1, ing("minecraft:iron_ingot", 2));
+        register(m, "minecraft:flint_and_steel", 1, ing("minecraft:iron_ingot", 1), ing("minecraft:flint", 1));
+        register(m, "minecraft:blaze_powder", 2, ing("minecraft:blaze_rod", 1));
+        register(m, "minecraft:ender_eye", 1, ing("minecraft:ender_pearl", 1), ing("minecraft:blaze_powder", 1));
         register(m, "minecraft:iron_helmet", 1, ing("minecraft:iron_ingot", 5));
         register(m, "minecraft:iron_chestplate", 1, ing("minecraft:iron_ingot", 8));
         register(m, "minecraft:iron_leggings", 1, ing("minecraft:iron_ingot", 7));

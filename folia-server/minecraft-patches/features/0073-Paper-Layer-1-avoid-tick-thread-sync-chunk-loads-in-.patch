@@ -28,7 +28,89 @@ index 605e4b12..91617af4 100644
          boolean climbing = this.isStateClimbable(supportingState);
          this.moveDist += climbing ? movedDistance : horizontalMovedDistance;
          this.flyDist += movedDistance;
-@@ -3389,7 +3391,10 @@ public abstract class Entity
+@@ -1642,8 +1644,10 @@ public abstract class Entity
+         if (this.isAffectedByBlocks()) {
+             if (this.onGround()) {
+                 BlockPos effectPos = this.getOnPosLegacy();
+-                BlockState effectState = this.level().getBlockState(effectPos);
+-                effectState.getBlock().stepOn(this.level(), effectPos, effectState, this);
++                BlockState effectState = this.level().getBlockStateIfLoaded(effectPos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++                if (effectState != null) {
++                    effectState.getBlock().stepOn(this.level(), effectPos, effectState, this);
++                }
+             }
+ 
+             boolean wasOnFire = this.isOnFire();
+@@ -2162,7 +2166,10 @@ public abstract class Entity
+                 }
+                 // Folia end - region threading
+                 iterations.set(iteration);
+-                BlockState state = this.level().getBlockState(blockIntersection);
++                BlockState state = this.level().getBlockStateIfLoaded(blockIntersection); // Paper - avoid tick-thread sync chunk load across unloaded borders
++                if (state == null) {
++                    return false;
++                }
+                 if (state.isAir()) {
+                     if (debugEntityBlockIntersections) {
+                         this.debugBlockIntersection((ServerLevel)this.level(), blockIntersection.immutable(), false, false);
+@@ -2273,8 +2280,8 @@ public abstract class Entity
+ 
+     protected BlockPos getPrimaryStepSoundBlockPos(final BlockPos affectingPos) {
+         BlockPos abovePos = affectingPos.above();
+-        BlockState aboveState = this.level().getBlockState(abovePos);
+-        return !aboveState.is(BlockTags.INSIDE_STEP_SOUND_BLOCKS) && !aboveState.is(BlockTags.COMBINATION_STEP_SOUND_BLOCKS) ? affectingPos : abovePos;
++        BlockState aboveState = this.level().getBlockStateIfLoaded(abovePos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        return aboveState == null || (!aboveState.is(BlockTags.INSIDE_STEP_SOUND_BLOCKS) && !aboveState.is(BlockTags.COMBINATION_STEP_SOUND_BLOCKS)) ? affectingPos : abovePos;
+     }
+ 
+     protected void playCombinationStepSounds(final BlockState primaryStepSound, final BlockState secondaryStepSound) {
+@@ -2398,7 +2405,7 @@ public abstract class Entity
+                         GameEvent.HIT_GROUND,
+                         this.position,
+                         GameEvent.Context.of(
+-                            this, this.mainSupportingBlockPos.<BlockState>map(blockPos -> this.level().getBlockState(blockPos)).orElse(onState)
++                            this, this.mainSupportingBlockPos.<BlockState>map(blockPos -> this.level().getBlockStateIfLoaded(blockPos)).orElse(onState) // Paper - avoid tick-thread sync chunk load across unloaded borders
+                         )
+                     );
+                 } // Paper - Add EntityLandEvent
+@@ -2543,21 +2550,23 @@ public abstract class Entity
+ 
+     @Deprecated
+     protected BlockState getBlockStateOnLegacy() {
+-        return this.level().getBlockState(this.getOnPosLegacy());
++        final BlockState state = this.level().getBlockStateIfLoaded(this.getOnPosLegacy()); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        return state != null ? state : Blocks.AIR.defaultBlockState();
+     }
+ 
+     public BlockState getBlockStateOn() {
+-        return this.level().getBlockState(this.getOnPos());
++        final BlockState state = this.level().getBlockStateIfLoaded(this.getOnPos()); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        return state != null ? state : Blocks.AIR.defaultBlockState();
+     }
+ 
+     public boolean canSpawnSprintParticle() {
+         return this.isSprinting() && !this.isInWater() && !this.isSpectator() && !this.isCrouching() && !this.isInLava() && this.isAlive();
+     }
+ 
+     protected void spawnSprintParticle() {
+         BlockPos pos = this.getOnPosLegacy();
+-        BlockState blockState = this.level().getBlockState(pos);
+-        if (blockState.getRenderShape() != RenderShape.INVISIBLE) {
++        BlockState blockState = this.level().getBlockStateIfLoaded(pos); // Paper - avoid tick-thread sync chunk load across unloaded borders
++        if (blockState != null && blockState.getRenderShape() != RenderShape.INVISIBLE) {
+             Vec3 movement = this.getDeltaMovement();
+             BlockPos entityPosition = this.blockPosition();
+             double x = this.getX() + (this.random.nextDouble() - 0.5) * this.dimensions.width();
+@@ -2629,7 +2638,7 @@ public abstract class Entity
+         this.yo = y;
+         this.zo = cz;
+         this.setPos(cx, y, cz);
+-        if (this.valid) this.level.getChunk((int) Math.floor(this.getX()) >> 4, (int) Math.floor(this.getZ()) >> 4); // CraftBukkit
++        if (this.valid) this.level.getChunkIfLoaded((int) Math.floor(this.getX()) >> 4, (int) Math.floor(this.getZ()) >> 4); // CraftBukkit // Paper - avoid tick-thread sync chunk load across unloaded borders
+     }
+ 
+     public void snapTo(final Vec3 pos) {
+@@ -3389,7 +3398,10 @@ public abstract class Entity
  
          for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
              for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
@@ -40,7 +122,7 @@ index 605e4b12..91617af4 100644
                  final int sectionsLen = chunk.paper$getSectionCountRaw();
  
                  for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
-@@ -6370,7 +6375,11 @@ public abstract class Entity
+@@ -6370,7 +6382,11 @@ public abstract class Entity
  
      public BlockState getInBlockState() {
          if (this.inBlockState == null) {

@@ -5134,16 +5134,14 @@ index 5acf2cfcd939708bf7845dfbc9dc36ff80add8c1..8d67e0ad6727de4a031bfb403c7f050c
          if (this.scaledHealth != (this.scaledHealth = scale)) {
              this.updateScaledHealth();
          }
-@@ -2731,8 +2914,10 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+@@ -2731,8 +2914,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
  
      @Override
      public int getPing() {
 -        if (this.getHandle().connection == null) throw new UnsupportedOperationException("Too early to call this method at this stage");
 -        return this.getHandle().connection.latency();
-+        final ServerPlayer raw = this.canReadEntityStateOffRegion("Player#getPing")
-+            ? (ServerPlayer) this.entity : this.getHandle();
-+        if (raw.connection == null) throw new UnsupportedOperationException("Too early to call this method at this stage");
-+        return raw.connection.latency();
++        final net.minecraft.server.network.ServerGamePacketListenerImpl connection = this.getHandle().connection;
++        return connection != null ? connection.latency() : 0;
      }
  
      @Override

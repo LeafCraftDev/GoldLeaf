@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf <goldleaf@leafcraft.dev>
+Date: Tue, 29 Dec 2026 18:36:00 -0600
+Subject: [PATCH] Paper Layer 1 guard cross-region hooked entity in FishingHook
+
+diff --git a/net/minecraft/world/entity/projectile/FishingHook.java b/net/minecraft/world/entity/projectile/FishingHook.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/projectile/FishingHook.java
++++ b/net/minecraft/world/entity/projectile/FishingHook.java
+@@ -209,9 +209,10 @@ public class FishingHook extends Projectile {
+             } else {
+                 if (this.currentState == FishingHook.FishHookState.HOOKED_IN_ENTITY) {
+                     if (this.hookedIn != null) {
+-                        if (!this.hookedIn.isRemoved() && this.hookedIn.canInteractWithLevel() && this.hookedIn.level().dimension() == this.level().dimension()
+-                            )
+-                         {
++                        if (!this.hookedIn.isRemoved()
++                            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.hookedIn) // GoldLeaf - Layer 1: unhook if target moved across Folia regions
++                            && this.hookedIn.canInteractWithLevel()
++                            && this.hookedIn.level().dimension() == this.level().dimension()) {
+                             this.setPos(this.hookedIn.getX(), this.hookedIn.getY(0.8), this.hookedIn.getZ());
+                         } else {
+                             this.setHookedEntity(null);
+@@ -508,6 +509,9 @@ public class FishingHook extends Projectile {
+         Player owner = this.getPlayerOwner();
+         if (!this.level().isClientSide() && owner != null && !this.shouldStopFishing(owner)) {
+             int dmg = 0;
++            if (this.hookedIn != null && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.hookedIn)) { // GoldLeaf - Layer 1: release off-region hooked target before reeling
++                this.setHookedEntity(null);
++            }
+             if (this.hookedIn != null) {
+                 // CraftBukkit start
+                 org.bukkit.event.player.PlayerFishEvent playerFishEvent = new org.bukkit.event.player.PlayerFishEvent((org.bukkit.entity.Player) owner.getBukkitEntity(), this.hookedIn.getBukkitEntity(), (org.bukkit.entity.FishHook) this.getBukkitEntity(), org.bukkit.craftbukkit.CraftEquipmentSlot.getHand(hand), org.bukkit.event.player.PlayerFishEvent.State.CAUGHT_ENTITY); // Paper - Add hand parameter to PlayerFishEvent
+@@ -603,6 +607,9 @@ public class FishingHook extends Projectile {
+     }
+ 
+     public void pullEntity(final Entity entity) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) { // GoldLeaf - Layer 1: avoid off-region velocity mutation
++            return;
++        }
+         Entity owner = this.getOwner();
+         if (owner != null && entity.canSimulateMovement()) {
+             Vec3 delta = new Vec3(owner.getX() - this.getX(), owner.getY() - this.getY(), owner.getZ() - this.getZ()).scale(0.1);

@@ -29,6 +29,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ClientInformation;
@@ -130,11 +131,19 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         }
     }
 
-    private static final class LoopbackBotSession {
+    static final class LoopbackBotSession {
         final ServerPlayer player;
         final Connection connection;
         final EmbeddedChannel channel;
         final AtomicBoolean detached = new AtomicBoolean(false);
+        @Nullable ServerLevel miningLevel;
+        @Nullable BlockPos miningPos;
+        float miningProgress;
+        long lastMineGameTick = Long.MIN_VALUE;
+        int lastCrackStage = -1;
+        int miningSwingCount;
+        int lastCompletedBreakSwings;
+        long lastMiningTickBudget = 1L;
 
         LoopbackBotSession(
             final ServerPlayer player,
@@ -146,10 +155,25 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
             this.channel = channel;
         }
 
+        void clearMiningProgress(final @Nullable ServerPlayer targetPlayer, final boolean clearOverlay) {
+            if (clearOverlay && canRunWorldDataMutation(this.miningLevel) && this.miningPos != null && targetPlayer != null
+                && TickThread.isTickThreadFor(this.miningLevel, this.miningPos)
+                && areBlockAndNeighborsOwnedAndLoaded(this.miningLevel, this.miningPos)) {
+                this.miningLevel.destroyBlockProgress(targetPlayer.getId(), this.miningPos, -1);
+            }
+            this.miningLevel = null;
+            this.miningPos = null;
+            this.miningProgress = 0.0f;
+            this.lastMineGameTick = Long.MIN_VALUE;
+            this.lastCrackStage = -1;
+            this.miningSwingCount = 0;
+        }
+
         void disconnect(final MinecraftServer server) {
             if (!this.detached.compareAndSet(false, true)) {
                 return;
             }
+            clearMiningProgress(this.player, TickThread.isTickThreadFor(this.player));
             // S-002 guard: RegionizedPlayerChunkLoader#removePlayer early-returns if !isRealPlayer.
             // Ensure any attached chunk loader is always released cleanly on disconnect.
             if (((ChunkSystemServerPlayer) this.player).moonrise$getChunkLoader() != null) {
@@ -167,8 +191,10 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                 LOGGER.warn("[GoldLeaf-Bot S-002] Error releasing EmbeddedChannel for {}",
                     this.player.getScoreboardName(), t);
             }
-            // During shutdown region ticks may have stopped; ensure PlayerList#remove still runs.
-            if (!server.isRunning() || server.isStopped()) {
+            // During shutdown region ticks may have stopped; only finalize PlayerList#remove when
+            // thread-local region world data is bound (RegionShutdownThread tears down remaining
+            // players inside per-region shutdown blocks).
+            if ((!server.isRunning() || server.isStopped()) && canRunWorldDataMutation(this.player.level())) {
                 try {
                     this.connection.handleDisconnection();
                 } catch (final Throwable t) {
@@ -177,6 +203,10 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                 }
             }
         }
+    }
+
+    static boolean canRunWorldDataMutation(final @Nullable ServerLevel level) {
+        return level != null && level.getCurrentWorldData() != null;
     }
 
     private final ConcurrentHashMap<UUID, SyntheticPlayerHandle.PositionSnapshot> attachedPositions =
@@ -264,13 +294,15 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         if (session == null) {
             return;
         }
-        executeActionOnPlayer(handle, session.player, action);
+        executeActionOnPlayer(handle, session, session.player, action, 1);
     }
 
     private boolean executeActionOnPlayer(
         final SyntheticPlayerHandle handle,
+        final @Nullable LoopbackBotSession session,
         final ServerPlayer player,
-        final SyntheticPlayerAction action
+        final SyntheticPlayerAction action,
+        final int tickBudget
     ) {
         if (!TickThread.isTickThreadFor(player)) {
             LOGGER.warn("[GoldLeaf-Bot F-001] Skipped action {} for '{}' off owning region thread",
@@ -336,7 +368,7 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                 return true;
             }
             case BREAK_BLOCK -> {
-                return applyBreakBlock(player, action);
+                return applyBreakBlock(session, player, action, tickBudget);
             }
             case USE_ON_BLOCK -> {
                 return applyUseOnBlock(player, action);
@@ -439,15 +471,109 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         return true;
     }
 
-    private static boolean applyBreakBlock(final ServerPlayer player, final SyntheticPlayerAction action) {
-        final ServerLevel level = player.level();
-        final BlockPos pos = new BlockPos(action.blockX(), action.blockY(), action.blockZ());
-        final int cx = pos.getX() >> 4;
-        final int cz = pos.getZ() >> 4;
-        if (!TickThread.isTickThreadFor(level, cx, cz)) {
+    private static boolean areBlockAndNeighborsOwnedAndLoaded(final ServerLevel level, final BlockPos pos) {
+        final int x = pos.getX();
+        final int z = pos.getZ();
+        final int cx = x >> 4;
+        final int cz = z >> 4;
+        if (!TickThread.isTickThreadFor(level, cx, cz) || level.getChunkIfLoadedImmediately(cx, cz) == null) {
             return false;
         }
-        if (level.getChunkIfLoadedImmediately(cx, cz) == null) {
+        final int minCx = (x - 1) >> 4;
+        final int maxCx = (x + 1) >> 4;
+        final int minCz = (z - 1) >> 4;
+        final int maxCz = (z + 1) >> 4;
+        for (int ncx = minCx; ncx <= maxCx; ncx++) {
+            for (int ncz = minCz; ncz <= maxCz; ncz++) {
+                if ((ncx != cx || ncz != cz)
+                    && (!TickThread.isTickThreadFor(level, ncx, ncz) || level.getChunkIfLoadedImmediately(ncx, ncz) == null)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static long miningMaxGapTicks(final long tickBudget) {
+        return Math.max(12L, Math.max(1L, tickBudget) * 3L);
+    }
+
+    static float advanceMiningProgress(
+        final float currentProgress,
+        final float perTickProgress,
+        final long elapsedTicks
+    ) {
+        final float safeCurrent = Math.max(0.0f, currentProgress);
+        final float safePerTick = Math.max(0.0f, perTickProgress);
+        final long safeElapsed = Math.max(1L, elapsedTicks);
+        return safeCurrent + safePerTick * safeElapsed;
+    }
+
+    static int miningCrackStage(final float progress) {
+        if (progress <= 0.0f) {
+            return 0;
+        }
+        return Math.min(9, Math.max(0, (int) (progress * 10.0f)));
+    }
+
+    /**
+     * Advances a session's vanilla block-mining progress for one controller swing and returns whether
+     * the block reached completion ({@code progress >= 1.0f}).
+     */
+    static boolean stepMiningSession(
+        final @Nullable LoopbackBotSession session,
+        final @Nullable ServerPlayer player,
+        final ServerLevel level,
+        final BlockPos pos,
+        final float perTickProgress,
+        final long nowTick,
+        final int tickBudget
+    ) {
+        final int safeBudget = Math.max(1, tickBudget);
+        final long maxGap = miningMaxGapTicks(safeBudget);
+        final boolean continuing = session != null
+            && session.miningLevel == level
+            && pos.equals(session.miningPos)
+            && session.lastMineGameTick != Long.MIN_VALUE
+            && (nowTick - session.lastMineGameTick) >= 0L
+            && (nowTick - session.lastMineGameTick) <= maxGap;
+        if (!continuing && session != null) {
+            session.clearMiningProgress(player, player != null);
+            session.miningLevel = level;
+            session.miningPos = pos.immutable();
+        }
+        final long elapsed = continuing
+            ? Math.max(1L, Math.min(safeBudget, nowTick - session.lastMineGameTick))
+            : safeBudget;
+        final float nextProgress;
+        if (session != null) {
+            nextProgress = advanceMiningProgress(session.miningProgress, perTickProgress, elapsed);
+            session.miningProgress = nextProgress;
+            session.miningSwingCount++;
+            session.lastMineGameTick = nowTick;
+            session.lastMiningTickBudget = safeBudget;
+        } else {
+            nextProgress = advanceMiningProgress(0.0f, perTickProgress, elapsed);
+        }
+        if (nextProgress >= 1.0f) {
+            if (session != null) {
+                session.lastCompletedBreakSwings = Math.max(1, session.miningSwingCount);
+                session.clearMiningProgress(player, player != null);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean applyBreakBlock(
+        final @Nullable LoopbackBotSession session,
+        final ServerPlayer player,
+        final SyntheticPlayerAction action,
+        final int tickBudget
+    ) {
+        final ServerLevel level = player.level();
+        final BlockPos pos = new BlockPos(action.blockX(), action.blockY(), action.blockZ());
+        if (!areBlockAndNeighborsOwnedAndLoaded(level, pos)) {
             return false;
         }
         final double dx = (pos.getX() + 0.5) - player.getX();
@@ -460,19 +586,29 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         if (state.isAir() || state.getDestroySpeed(level, pos) < 0.0f) {
             return false;
         }
+        final float perTick = state.getDestroyProgress(player, level, pos);
+        final long nowTick = level.getGameTime();
+        final boolean completed = stepMiningSession(session, player, level, pos, perTick, nowTick, tickBudget);
         player.getBukkitEntity().swingMainHand();
-        return player.gameMode.destroyBlock(pos);
+        if (completed) {
+            return player.gameMode.destroyBlock(pos);
+        }
+        if (session != null) {
+            final int stage = miningCrackStage(session.miningProgress);
+            if (stage != session.lastCrackStage) {
+                level.destroyBlockProgress(player.getId(), pos, stage);
+                session.lastCrackStage = stage;
+            }
+        }
+        return false;
     }
 
     private static boolean applyUseOnBlock(final ServerPlayer player, final SyntheticPlayerAction action) {
         final ServerLevel level = player.level();
         final BlockPos pos = new BlockPos(action.blockX(), action.blockY(), action.blockZ());
-        final int cx = pos.getX() >> 4;
-        final int cz = pos.getZ() >> 4;
-        if (!TickThread.isTickThreadFor(level, cx, cz)) {
-            return false;
-        }
-        if (level.getChunkIfLoadedImmediately(cx, cz) == null) {
+        final Direction face = DIRECTIONS_BY_ORDINAL[action.faceOrdinal()];
+        if (!areBlockAndNeighborsOwnedAndLoaded(level, pos)
+            || !areBlockAndNeighborsOwnedAndLoaded(level, pos.relative(face))) {
             return false;
         }
         final double dx = (pos.getX() + 0.5) - player.getX();
@@ -481,7 +617,6 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         if (dx * dx + dy * dy + dz * dz > MAX_INTERACT_REACH_SQ) {
             return false;
         }
-        final Direction face = DIRECTIONS_BY_ORDINAL[action.faceOrdinal()];
         final Vec3 hitLoc = Vec3.atCenterOf(pos).add(
             face.getStepX() * 0.5, face.getStepY() * 0.5, face.getStepZ() * 0.5
         );
@@ -746,15 +881,21 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                     return;
                 }
                 if (entity instanceof ServerPlayer currentPlayer && TickThread.isTickThreadFor(currentPlayer)) {
+                    if (currentPlayer.isAlive()) {
+                        ensureSyntheticClientLoadedOnRegionThread(currentPlayer);
+                    } else {
+                        session.clearMiningProgress(currentPlayer, true);
+                    }
                     syncPositionToHandle(handle, currentPlayer);
                     try {
                         final SyntheticPlayerObservation obs = sampleObservation(currentPlayer, controller);
+                        final int tickBudget = Math.max(1, intervalTicks);
                         controller.onRegionTick(handle, obs, action -> {
                             if (cancelled.get() || !handle.isActive() || action == null) {
                                 return false;
                             }
                             handle.applyActionDirectly(action);
-                            return executeActionOnPlayer(handle, currentPlayer, action);
+                            return executeActionOnPlayer(handle, session, currentPlayer, action, tickBudget);
                         });
                         handle.recordControllerTick();
                     } catch (final Throwable t) {
@@ -801,11 +942,20 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         final List<SyntheticPlayerObservation.NearbyEntity> nearby = new ArrayList<>();
         if (scanRadius > 0.0) {
             final AABB box = player.getBoundingBox().inflate(scanRadius, Math.min(8.0, scanRadius), scanRadius);
-            final List<Entity> entities = level.getEntities(
-                player,
-                box,
-                entity -> entity.isAlive() && TickThread.isTickThreadFor(entity)
-            );
+            final List<Entity> entities;
+            if (TickThread.isTickThreadFor(level, box)) {
+                entities = level.getEntities(
+                    player,
+                    box,
+                    entity -> entity.isAlive() && TickThread.isTickThreadFor(entity)
+                );
+            } else {
+                // Zero-clamping lock-free read-only snapshot across region/virtual seams (goldleaf-ADR-061).
+                entities = new ArrayList<>();
+                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel) level)
+                    .moonrise$getEntityLookup()
+                    .paper$getReadOnlyEntitiesSnapshot(player, box, entities, Entity::isAlive);
+            }
             for (final Entity entity : entities) {
                 if (nearby.size() >= MAX_OBSERVED_ENTITIES) {
                     break;
@@ -815,9 +965,13 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                 final boolean hostile = entity instanceof Enemy;
                 final boolean baby = entity instanceof AgeableMob ageable && ageable.isBaby();
                 final boolean itemDrop = entity instanceof ItemEntity;
-                final String itemKey = entity instanceof ItemEntity drop
-                    ? BuiltInRegistries.ITEM.getKey(drop.getItem().getItem()).toString()
-                    : "";
+                String itemKey = "";
+                if (entity instanceof ItemEntity drop) {
+                    final ItemStack dropStack = drop.getItem();
+                    if (dropStack != null && !dropStack.isEmpty()) {
+                        itemKey = BuiltInRegistries.ITEM.getKey(dropStack.getItem()).toString();
+                    }
+                }
                 nearby.add(new SyntheticPlayerObservation.NearbyEntity(
                     entity.getId(),
                     typeKey,
@@ -1022,7 +1176,7 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
                     return;
                 }
                 if (entity instanceof ServerPlayer currentPlayer && TickThread.isTickThreadFor(currentPlayer)) {
-                    executeActionOnPlayer(handle, currentPlayer, action);
+                    executeActionOnPlayer(handle, session, currentPlayer, action, Math.max(1, intervalTicks));
                     handle.recordRepeatingActionExecution();
                     scheduleNextRepeatingTick(handle, session, action, intervalTicks, cancelled);
                 }
@@ -1098,6 +1252,55 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         return session != null ? session.player : null;
     }
 
+    /**
+     * Returns the active multi-tick mining target for {@code botUuid} on its owning region thread,
+     * or {@code null} if the bot is idle, detached, off-region, changed dimension, or exceeded the
+     * mining continuity gap.
+     */
+    public @Nullable BlockPos activeMiningTarget(final UUID botUuid) {
+        if (botUuid == null) {
+            return null;
+        }
+        final LoopbackBotSession session = this.liveSessions.get(botUuid);
+        if (session == null || session.detached.get() || !TickThread.isTickThreadFor(session.player)) {
+            return null;
+        }
+        final ServerLevel currentLevel = session.player.level();
+        if (session.miningPos == null
+            || session.miningLevel != currentLevel
+            || session.lastMineGameTick == Long.MIN_VALUE) {
+            return null;
+        }
+        final long elapsed = currentLevel.getGameTime() - session.lastMineGameTick;
+        final long maxGap = miningMaxGapTicks(session.lastMiningTickBudget);
+        if (elapsed < 0L || elapsed > maxGap) {
+            return null;
+        }
+        return session.miningPos;
+    }
+
+    /**
+     * Returns whether {@code botUuid} currently has an active in-progress multi-tick block break.
+     */
+    public boolean isActivelyMining(final UUID botUuid) {
+        return activeMiningTarget(botUuid) != null;
+    }
+
+    /**
+     * Returns the number of controller swings taken by {@code botUuid}'s most recently completed
+     * block break ({@code 0} if none completed yet or off-region/detached).
+     */
+    public int lastBreakSwingCount(final UUID botUuid) {
+        if (botUuid == null) {
+            return 0;
+        }
+        final LoopbackBotSession session = this.liveSessions.get(botUuid);
+        if (session == null || session.detached.get() || !TickThread.isTickThreadFor(session.player)) {
+            return 0;
+        }
+        return session.lastCompletedBreakSwings;
+    }
+
     // MinecraftServer.getServer() can be null in headless unit tests.
     @SuppressWarnings("java:S2583")
     private void attachLoopbackServerPlayer(
@@ -1147,10 +1350,26 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
             if (((ChunkSystemServerPlayer) player).moonrise$getChunkLoader() != null) {
                 ((ChunkSystemServerLevel) level).moonrise$getPlayerChunkLoader().removePlayer(player);
             }
-            player.isRealPlayer = false;
         }
+        // Tag as synthetic and non-persistent so PlayerList#save skips disk I/O (S-005).
+        player.paper$setSyntheticPlayer(true);
+        if (shouldRetainNativeChunkLoader(handle)) {
+            // Retain RegionizedPlayerChunkLoader eligibility when chunk loading is enabled (S-002).
+            player.isRealPlayer = true;
+        }
+        player.getBukkitEntity().setPersistent(false);
+        ensureSyntheticClientLoadedOnRegionThread(player);
 
         this.liveSessions.put(handle.uuid(), new LoopbackBotSession(player, connection, channel));
+    }
+
+    private static void ensureSyntheticClientLoadedOnRegionThread(final ServerPlayer player) {
+        if (player.isChangingDimension()) {
+            player.hasChangedDimension();
+        }
+        if (player.connection != null && !player.connection.hasClientLoaded()) {
+            player.connection.handleAcceptPlayerLoad(new ServerboundPlayerLoadedPacket());
+        }
     }
 
     private static int chunkCoord(final double coord) {

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf <goldleaf@leafcraft.dev>
+Date: Wed, 30 Dec 2026 12:55:00 -0600
+Subject: [PATCH] Paper Layer 1 preload FULL chunks before NetherPortalBlock.createDimensionTransition
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5182,11 +5182,22 @@ public abstract class Entity
+                             new Vec3(0.5, 0.0, 0.0) :
+                             Entity.this.getRelativePortalPosition(originalPortalDirection, originalPortalRectangle);
+ 
+-                        portalInfoCompletable.complete(
+-                            net.minecraft.world.level.block.NetherPortalBlock.createDimensionTransition(
+-                                destination, portal, originalPortalDirection, relativePos,
+-                                Entity.this, TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET)
+-                            )
++                        // GoldLeaf - Layer 1: preload FULL chunks before NetherPortalBlock.createDimensionTransition to avoid tick-thread sync chunk loads
++                        final int minX = portal.minCorner.getX() - 4;
++                        final int maxX = portal.minCorner.getX() + portal.axis1Size + 4;
++                        final int minZ = portal.minCorner.getZ() - 4;
++                        final int maxZ = portal.minCorner.getZ() + portal.axis1Size + 4;
++                        destination.moonrise$loadChunksAsync(
++                            minX >> 4, maxX >> 4, minZ >> 4, maxZ >> 4,
++                            ca.spottedleaf.concurrentutil.util.Priority.HIGH,
++                            (portalChunks) -> {
++                                portalInfoCompletable.complete(
++                                    net.minecraft.world.level.block.NetherPortalBlock.createDimensionTransition(
++                                        destination, portal, originalPortalDirection, relativePos,
++                                        Entity.this, TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET)
++                                    )
++                                );
++                            }
+                         );
+                     }
+                 );

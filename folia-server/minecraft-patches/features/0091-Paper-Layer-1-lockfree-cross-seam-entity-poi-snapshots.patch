@@ -1,0 +1,533 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf <goldleaf@leafcraft.dev>
+Date: Sat, 26 Dec 2026 17:55:00 -0600
+Subject: [PATCH] Paper Layer 1 lock-free cross-seam entity and POI snapshots (goldleaf-ADR-061)
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 00000000..11111111 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -59,10 +59,25 @@
+     private final Reference2ObjectOpenHashMap<Class<? extends Entity>, EntityCollectionBySection> entitiesByClass;
+     private final Reference2ObjectOpenHashMap<EntityType<?>, EntityCollectionBySection> entitiesByType;
+     private final EntityList entities = new EntityList();
++    private static final Entity[] EMPTY_ENTITY_SNAPSHOT = new Entity[0];
++    private volatile Entity[] paper$allEntitiesSnapshot = EMPTY_ENTITY_SNAPSHOT;
+ 
+-    public FullChunkStatus status;
++    public volatile FullChunkStatus status;
+     public final ChunkData chunkData;
+ 
++    public Entity[] paper$getAllEntitiesSnapshot() {
++        return this.paper$allEntitiesSnapshot;
++    }
++
++    private void paper$rebuildAllEntitiesSnapshot() {
++        final int size = this.entities.size();
++        if (size == 0) {
++            this.paper$allEntitiesSnapshot = EMPTY_ENTITY_SNAPSHOT;
++        } else {
++            this.paper$allEntitiesSnapshot = Arrays.copyOf(this.entities.getRawData(), size);
++        }
++    }
++
+     private boolean isTransient;
+ 
+     public boolean isTransient() {
+@@ -318,6 +333,7 @@
+             byType.addEntity(entity, sectionIndex);
+         }
+ 
++        this.paper$rebuildAllEntitiesSnapshot();
+         return true;
+     }
+ 
+@@ -378,6 +394,7 @@
+         final EntityCollectionBySection byType = this.entitiesByType.get(entity.getType());
+         byType.removeEntity(entity, sectionIndex);
+ 
++        this.paper$rebuildAllEntitiesSnapshot();
+         return true;
+     }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 00000000..11111111 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -627,6 +627,65 @@
+         }
+     }
+ 
++    public void paper$getReadOnlyEntitiesSnapshot(
++        final @org.jspecify.annotations.Nullable Entity except,
++        final AABB box,
++        final List<Entity> into,
++        final @org.jspecify.annotations.Nullable Predicate<? super Entity> predicate
++    ) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++                if (region == null) {
++                    continue;
++                }
++
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk == null) {
++                            continue;
++                        }
++                        final FullChunkStatus chunkStatus = chunk.status;
++                        if (chunkStatus == null || !chunkStatus.isOrAfter(FullChunkStatus.FULL)) {
++                            continue;
++                        }
++                        final Entity[] snapshot = chunk.paper$getAllEntitiesSnapshot();
++                        for (int i = 0, len = snapshot.length; i < len; ++i) {
++                            final Entity entity = snapshot[i];
++                            if (entity == null || entity == except) {
++                                continue;
++                            }
++                            final AABB entityBox = entity.getBoundingBox();
++                            if (entityBox == null || !entityBox.intersects(box)) {
++                                continue;
++                            }
++                            if (predicate == null || predicate.test(entity)) {
++                                into.add(entity);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     public void getHardCollidingEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+diff --git a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+index 00000000..11111111 100644
+--- a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
++++ b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+@@ -99,6 +99,7 @@
+                                                  final PoiManager.Occupancy occupancy,
+                                                  final boolean load,
+                                                  final List<PoiRecord> ret) {
++        final net.minecraft.server.level.ServerLevel poiWorld = poiStorage.moonrise$getWorld();
+         final Predicate<? super PoiRecord> occupancyFilter = occupancy.getTest();
+ 
+         final List<PoiRecord> closestRecords = new ArrayList<>();
+@@ -167,6 +168,36 @@
+                 }
+             }
+ 
++            if (poiWorld != null && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(poiWorld, sectionX, sectionZ)) {
++                final PoiRecord[] snapshot = poiStorage.paper$getReadOnlySnapshotIfLoaded(key);
++                if (snapshot == null || snapshot.length == 0) {
++                    continue;
++                }
++                for (final PoiRecord poiData : snapshot) {
++                    if (!villagePlaceType.test(poiData.getPoiType()) || !occupancyFilter.test(poiData)) {
++                        continue;
++                    }
++                    final BlockPos poiPosition = poiData.getPos();
++                    if (Math.abs(poiPosition.getX() - sourcePosition.getX()) > range
++                            || Math.abs(poiPosition.getZ() - sourcePosition.getZ()) > range) {
++                        continue;
++                    }
++                    final double dataRange = poiPosition.distSqr(sourcePosition);
++                    if (dataRange > closestDistanceSquared) {
++                        continue;
++                    }
++                    if (predicate != null && !predicate.test(poiData.getPoiType(), poiPosition)) {
++                        continue;
++                    }
++                    if (dataRange < closestDistanceSquared) {
++                        closestRecords.clear();
++                        closestDistanceSquared = dataRange;
++                    }
++                    closestRecords.add(poiData);
++                }
++                continue;
++            }
++
+             final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
+ 
+             if (poiSectionOptional == null || !poiSectionOptional.isPresent()) {
+@@ -423,6 +454,54 @@
+                 }
+             }
+ 
++            if (glWorld != null && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(glWorld, sectionX, sectionZ)) {
++                final PoiRecord[] snapshot = poiStorage.paper$getReadOnlySnapshotIfLoaded(key);
++                if (snapshot == null || snapshot.length == 0) {
++                    continue;
++                }
++                for (final PoiRecord poiData : snapshot) {
++                    if (!villagePlaceType.test(poiData.getPoiType()) || !occupancyFilter.test(poiData)) {
++                        continue;
++                    }
++                    final BlockPos poiPosition = poiData.getPos();
++                    if (Math.abs(poiPosition.getX() - sourcePosition.getX()) > range
++                            || Math.abs(poiPosition.getZ() - sourcePosition.getZ()) > range) {
++                        continue;
++                    }
++                    final double dataRange = poiPosition.distSqr(sourcePosition);
++                    if (dataRange > maxDistanceSquared) {
++                        continue;
++                    }
++                    if (dataRange > furthestDistanceSquared && totalRecords >= max) {
++                        continue;
++                    }
++                    if (positionPredicate != null && !positionPredicate.test(poiPosition)) {
++                        continue;
++                    }
++                    if (dataRange > furthestDistanceSquared) {
++                        furthestDistanceSquared = dataRange;
++                    }
++                    closestRecords.computeIfAbsent(dataRange, (final double unused) -> new ArrayList<>()).add(poiData);
++                    if (++totalRecords >= max && closestRecords.size() >= 2) {
++                        int entriesInClosest = 0;
++                        final Iterator<Double2ObjectMap.Entry<List<PoiRecord>>> iterator = closestRecords.double2ObjectEntrySet().iterator();
++                        double nextFurthestDistanceSquared = 0.0;
++                        for (int i = 0, len = closestRecords.size() - 1; i < len; ++i) {
++                            final Double2ObjectMap.Entry<List<PoiRecord>> recordEntry = iterator.next();
++                            entriesInClosest += recordEntry.getValue().size();
++                            nextFurthestDistanceSquared = recordEntry.getDoubleKey();
++                        }
++                        if (entriesInClosest >= max) {
++                            final Double2ObjectMap.Entry<List<PoiRecord>> recordEntry = iterator.next();
++                            totalRecords -= recordEntry.getValue().size();
++                            iterator.remove();
++                            furthestDistanceSquared = nextFurthestDistanceSquared;
++                        }
++                    }
++                }
++                continue;
++            }
++
+             final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
+ 
+             if (poiSectionOptional == null || !poiSectionOptional.isPresent()) {
+@@ -660,9 +739,38 @@
+         // vanilla also searches by increasing Y section value
+         for (int currZ = lowerZ; currZ <= upperZ; ++currZ) {
+             for (int currX = lowerX; currX <= upperX; ++currX) {
++                final boolean ownedChunk = glWorld == null || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(glWorld, currX, currZ);
+                 for (int currY = lowerY; currY <= upperY; ++currY) { // vanilla searches the entire chunk because they're actually stupid. just search the sections we need
+-                    final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(CoordinateUtils.getChunkSectionKey(currX, currY, currZ)) :
+-                            poiStorage.get(CoordinateUtils.getChunkSectionKey(currX, currY, currZ));
++                    final long sectionKey = CoordinateUtils.getChunkSectionKey(currX, currY, currZ);
++                    if (!ownedChunk) {
++                        final PoiRecord[] snapshot = poiStorage.paper$getReadOnlySnapshotIfLoaded(sectionKey);
++                        if (snapshot == null || snapshot.length == 0) {
++                            continue;
++                        }
++                        for (final PoiRecord poiData : snapshot) {
++                            if (!villagePlaceType.test(poiData.getPoiType()) || !occupancyFilter.test(poiData)) {
++                                continue;
++                            }
++                            final BlockPos poiPosition = poiData.getPos();
++                            if (Math.abs(poiPosition.getX() - sourcePosition.getX()) > range
++                                    || Math.abs(poiPosition.getZ() - sourcePosition.getZ()) > range) {
++                                continue;
++                            }
++                            if (poiPosition.distSqr(sourcePosition) > maxDistanceSqr) {
++                                continue;
++                            }
++                            if (positionPredicate != null && !positionPredicate.test(poiPosition)) {
++                                continue;
++                            }
++                            ret.add(poiData);
++                            if (++added >= max) {
++                                return;
++                            }
++                        }
++                        continue;
++                    }
++                    final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(sectionKey) :
++                            poiStorage.get(sectionKey);
+                     final PoiSection poiSection = poiSectionOptional == null ? null : poiSectionOptional.orElse(null);
+                     if (poiSection == null) {
+                         continue;
+@@ -771,9 +879,38 @@
+         // vanilla also searches by increasing Y section value
+         for (int currZ = lowerZ; currZ <= upperZ; ++currZ) {
+             for (int currX = lowerX; currX <= upperX; ++currX) {
++                final boolean ownedChunk = glWorld == null || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(glWorld, currX, currZ);
+                 for (int currY = lowerY; currY <= upperY; ++currY) { // vanilla searches the entire chunk because they're actually stupid. just search the sections we need
+-                    final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(CoordinateUtils.getChunkSectionKey(currX, currY, currZ)) :
+-                            poiStorage.get(CoordinateUtils.getChunkSectionKey(currX, currY, currZ));
++                    final long sectionKey = CoordinateUtils.getChunkSectionKey(currX, currY, currZ);
++                    if (!ownedChunk) {
++                        final PoiRecord[] snapshot = poiStorage.paper$getReadOnlySnapshotIfLoaded(sectionKey);
++                        if (snapshot == null || snapshot.length == 0) {
++                            continue;
++                        }
++                        for (final PoiRecord poiData : snapshot) {
++                            if (!villagePlaceType.test(poiData.getPoiType()) || !occupancyFilter.test(poiData)) {
++                                continue;
++                            }
++                            final BlockPos poiPosition = poiData.getPos();
++                            if (Math.abs(poiPosition.getX() - sourcePosition.getX()) > range
++                                    || Math.abs(poiPosition.getZ() - sourcePosition.getZ()) > range) {
++                                continue;
++                            }
++                            if (poiPosition.distSqr(sourcePosition) > maxDistanceSqr) {
++                                continue;
++                            }
++                            if (positionPredicate != null && !positionPredicate.test(poiData.getPoiType(), poiPosition)) {
++                                continue;
++                            }
++                            ret.add(poiData);
++                            if (++added >= max) {
++                                return;
++                            }
++                        }
++                        continue;
++                    }
++                    final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(sectionKey) :
++                            poiStorage.get(sectionKey);
+                     final PoiSection poiSection = poiSectionOptional == null ? null : poiSectionOptional.orElse(null);
+                     if (poiSection == null) {
+                         continue;
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -113,6 +113,28 @@
+                         Path path = findPathToPois(body, poiPositions);
+                         if (path != null && path.canReach()) {
+                             BlockPos targetPos = path.getTarget();
++                            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, targetPos)) {
++                                if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.hasActiveSeams(level)) {
++                                    final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                                    final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                                    final int targetSx = (targetPos.getX() >> 4) >> regionShift;
++                                    final int targetSz = (targetPos.getZ() >> 4) >> regionShift;
++                                    if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(level, targetSx, targetSz)) {
++                                        for (int d = 0; d < 4; d++) {
++                                            final int nx = targetSx + (d == 0 ? 1 : d == 1 ? -1 : 0);
++                                            final int nz = targetSz + (d == 2 ? 1 : d == 3 ? -1 : 0);
++                                            if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(level, nx, nz, targetSx, targetSz)
++                                                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, nx << regionShift, nz << regionShift)) {
++                                                if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.recordCrossSeamCausalFlux(level, nx, nz, targetSx, targetSz)) {
++                                                    level.regioniser.mergeSectionsIfUnfenced(nx, nz, targetSx, targetSz);
++                                                }
++                                                break;
++                                            }
++                                        }
++                                    }
++                                }
++                                return true;
++                            }
+                             poiManager.getType(targetPos).ifPresent(type -> {
+                                 poiManager.take(poiType, (t, poiPos) -> poiPos.equals(targetPos), targetPos, 1);
+                                 toAcquire.set(GlobalPos.of(level.dimension(), targetPos));
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -169,6 +169,26 @@
+         }
+     }
+ 
++    public PoiRecord @Nullable [] paper$getReadOnlySnapshotIfLoaded(final long pos) {
++        final int chunkX = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionX(pos);
++        final int chunkY = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionY(pos);
++        final int chunkZ = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionZ(pos);
++        if (chunkY < ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection(this.world)
++            || chunkY > ca.spottedleaf.moonrise.common.util.WorldUtil.getMaxSection(this.world)) {
++            return null;
++        }
++        final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager manager =
++            ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.world)
++                .moonrise$getChunkTaskScheduler().chunkHolderManager;
++        final ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk ret =
++            manager.getPoiChunkIfLoaded(chunkX, chunkZ, true);
++        if (ret == null) {
++            return null;
++        }
++        final PoiSection section = ret.getSection(chunkY);
++        return section == null ? null : section.paper$getReadOnlySnapshot();
++    }
++
+     @Override
+     public final net.minecraft.server.level.ServerLevel moonrise$getWorld() {
+         return this.world;
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiRecord.java b/net/minecraft/world/entity/ai/village/poi/PoiRecord.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiRecord.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiRecord.java
+@@ -12,7 +12,7 @@
+ public class PoiRecord {
+     private final BlockPos pos;
+     private final Holder<PoiType> poiType;
+-    private int freeTickets;
++    private volatile int freeTickets;
+     private final Runnable setDirty;
+ 
+     private PoiRecord(final BlockPos pos, final Holder<PoiType> poiType, final int freeTickets, final Runnable setDirty) {
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiSection.java b/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiSection.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+@@ -34,6 +34,21 @@
+ 
+     // Paper start - rewrite chunk system
+     private final Optional<PoiSection> noAllocOptional = Optional.of((PoiSection)(Object)this);
++    private static final PoiRecord[] EMPTY_SNAPSHOT = new PoiRecord[0];
++    private volatile PoiRecord[] paper$readOnlySnapshot = EMPTY_SNAPSHOT;
++
++    public PoiRecord[] paper$getReadOnlySnapshot() {
++        return this.paper$readOnlySnapshot;
++    }
++
++    private void paper$rebuildReadOnlySnapshot() {
++        final int size = this.records.size();
++        if (size == 0) {
++            this.paper$readOnlySnapshot = EMPTY_SNAPSHOT;
++        } else {
++            this.paper$readOnlySnapshot = this.records.values().toArray(new PoiRecord[size]);
++        }
++    }
+ 
+     @Override
+     public final boolean moonrise$isEmpty() {
+@@ -90,6 +105,7 @@
+ 
+         this.records.put(key, record);
+         this.byType.computeIfAbsent(poiType, k -> Sets.newHashSet()).add(record);
++        this.paper$rebuildReadOnlySnapshot();
+         return true;
+     }
+ 
+@@ -99,6 +115,7 @@
+             LOGGER.error("POI data mismatch: never registered at {}", pos);
+         } else {
+             this.byType.get(poiRecord.getPoiType()).remove(poiRecord);
++            this.paper$rebuildReadOnlySnapshot();
+             LOGGER.debug("Removed POI of type {} @ {}", LogUtils.defer(poiRecord::getPoiType), LogUtils.defer(poiRecord::getPos));
+             this.setDirty.run();
+         }
+@@ -154,6 +171,7 @@
+     private void clear() {
+         this.records.clear();
+         this.byType.clear();
++        this.paper$readOnlySnapshot = EMPTY_SNAPSHOT;
+     }
+ 
+     public boolean isValid() {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 00000000..11111111 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -2016,18 +2016,30 @@
+         boolean trimmedSeam = false;
+         for (int sx = minSx; sx <= maxSx; sx++) {
+             for (int sz = minSz; sz <= maxSz; sz++) {
++                final boolean unowned = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, sx << regionShift, sz << regionShift);
+                 if ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, sx, sz))
+-                    || (hasVirtualSeams
+-                        && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, sx << regionShift, sz << regionShift)
+-                        && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, sx, sz))) {
++                    || (hasVirtualSeams && unowned && io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isSectionAdjacentToVirtualSeam(serverLevel, sx, sz))) {
+                     trimmedSeam = true;
++                    if (hasVirtualSeams && unowned) {
++                        for (int d = 0; d < 4; d++) {
++                            final int nx = sx + (d == 0 ? 1 : d == 1 ? -1 : 0);
++                            final int nz = sz + (d == 2 ? 1 : d == 3 ? -1 : 0);
++                            if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.isVirtualSeamEdge(serverLevel, nx, nz, sx, sz)
++                                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, nx << regionShift, nz << regionShift)) {
++                                if (io.papermc.paper.threadedregions.spi.VirtualSeamSpi.recordCrossSeamCausalFlux(serverLevel, nx, nz, sx, sz)) {
++                                    serverLevel.regioniser.mergeSectionsIfUnfenced(nx, nz, sx, sz);
++                                }
++                                break;
++                            }
++                        }
++                    }
+                 }
+             }
+         }
+         if (!trimmedSeam) {
+             return bb;
+         }
+-        // Clamp away remote-leased or locally virtual-seamed unowned border sections along X and Z.
++        // Clamp away all remote-leased or locally virtual-seamed unowned border/diagonal sections along X and Z.
+         final int centerSx = (Mth.floor((bb.minX + bb.maxX) * 0.5D) >> 4) >> regionShift;
+         final int centerSz = (Mth.floor((bb.minZ + bb.maxZ) * 0.5D) >> 4) >> regionShift;
+         final boolean centerUnownedSeam = (shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, centerSz))
+@@ -2035,25 +2047,24 @@
+         if (centerUnownedSeam) {
+             return null;
+         }
+-        if (minSx < centerSx
+-            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, minSx, centerSz))
+-                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, minSx << regionShift, centerSz << regionShift)))) {
+-            minX = Math.max(minX, (double) (centerSx * sectionBlocks));
+-        }
+-        if (maxSx > centerSx
+-            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, maxSx, centerSz))
+-                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, maxSx << regionShift, centerSz << regionShift)))) {
+-            maxX = Math.min(maxX, (double) ((centerSx + 1) * sectionBlocks) - 1.0E-4D);
+-        }
+-        if (minSz < centerSz
+-            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, minSz))
+-                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerSx << regionShift, minSz << regionShift)))) {
+-            minZ = Math.max(minZ, (double) (centerSz * sectionBlocks));
+-        }
+-        if (maxSz > centerSz
+-            && ((shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, centerSx, maxSz))
+-                || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, centerSx << regionShift, maxSz << regionShift)))) {
+-            maxZ = Math.min(maxZ, (double) ((centerSz + 1) * sectionBlocks) - 1.0E-4D);
++        for (int sx = minSx; sx <= maxSx; sx++) {
++            for (int sz = minSz; sz <= maxSz; sz++) {
++                final boolean sectionBlocked = (shardFence != null && shardFence.isRemoteLeasedSection(serverLevel, sx, sz))
++                    || (hasVirtualSeams && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, sx << regionShift, sz << regionShift));
++                if (!sectionBlocked) {
++                    continue;
++                }
++                if (sx < centerSx) {
++                    minX = Math.max(minX, (double) (centerSx * sectionBlocks));
++                } else if (sx > centerSx) {
++                    maxX = Math.min(maxX, (double) ((centerSx + 1) * sectionBlocks) - 1.0E-4D);
++                }
++                if (sz < centerSz) {
++                    minZ = Math.max(minZ, (double) (centerSz * sectionBlocks));
++                } else if (sz > centerSz) {
++                    maxZ = Math.min(maxZ, (double) ((centerSz + 1) * sectionBlocks) - 1.0E-4D);
++                }
++            }
+         }
+         if (minX > maxX || minZ > maxZ) {
+             return null;
+@@ -2435,9 +2446,11 @@
+                     this.neighborChanged(state, relativePos, changedBlock, null, false);
+                 } else if (state.isRedstoneConductor(this, relativePos)) {
+                     relativePos = relativePos.relative(direction);
+-                    state = this.getBlockState(relativePos);
+-                    if (state.is(Blocks.COMPARATOR)) {
+-                        this.neighborChanged(state, relativePos, changedBlock, null, false);
++                    if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, relativePos) && this.hasChunkAt(relativePos)) {
++                        state = this.getBlockState(relativePos);
++                        if (state.is(Blocks.COMPARATOR)) {
++                            this.neighborChanged(state, relativePos, changedBlock, null, false);
++                        }
+                     }
+                 }
+             }

@@ -12,8 +12,15 @@ import org.spongepowered.configurate.ConfigurateException;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Unit, quota, and zero-leak lifecycle tests for {@link SyntheticPlayerService}
@@ -578,6 +585,36 @@ class SyntheticPlayerServiceTest {
         assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:enchanting_table") != null);
         assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:hopper") != null);
         assertTrue(SyntheticSurvivalRecipes.lookup("minecraft:piston") != null);
+
+        final var flintAndSteel = SyntheticSurvivalRecipes.lookup("minecraft:flint_and_steel");
+        assertTrue(flintAndSteel != null, "flint_and_steel recipe must exist");
+        assertEquals(1, flintAndSteel.outputCount());
+        assertEquals(
+            List.of(
+                new SyntheticSurvivalRecipes.Ingredient("minecraft:iron_ingot", 1),
+                new SyntheticSurvivalRecipes.Ingredient("minecraft:flint", 1)
+            ),
+            flintAndSteel.ingredients()
+        );
+
+        final var blazePowder = SyntheticSurvivalRecipes.lookup("minecraft:blaze_powder");
+        assertTrue(blazePowder != null, "blaze_powder recipe must exist");
+        assertEquals(2, blazePowder.outputCount());
+        assertEquals(
+            List.of(new SyntheticSurvivalRecipes.Ingredient("minecraft:blaze_rod", 1)),
+            blazePowder.ingredients()
+        );
+
+        final var enderEye = SyntheticSurvivalRecipes.lookup("minecraft:ender_eye");
+        assertTrue(enderEye != null, "ender_eye recipe must exist");
+        assertEquals(1, enderEye.outputCount());
+        assertEquals(
+            List.of(
+                new SyntheticSurvivalRecipes.Ingredient("minecraft:ender_pearl", 1),
+                new SyntheticSurvivalRecipes.Ingredient("minecraft:blaze_powder", 1)
+            ),
+            enderEye.ingredients()
+        );
     }
 
     @Test
@@ -594,5 +631,179 @@ class SyntheticPlayerServiceTest {
         } finally {
             ch.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void multiTickMiningAccumulatesVanillaProgressByToolResetsOnSwitchOrGapAndCleansState() {
+        final int tickBudget = 4;
+        final net.minecraft.core.BlockPos stonePos = new net.minecraft.core.BlockPos(10, 64, -5);
+        final net.minecraft.core.BlockPos otherPos = new net.minecraft.core.BlockPos(11, 64, -5);
+        final net.minecraft.server.level.ServerLevel fakeLevel = null;
+
+        // 1. Bare-hand stone (hardness=1.5, incorrect tool -> 1 / (1.5 * 100) = 1/150 per tick)
+        //    With 4-tick cadence, requires ceil(150 / 4) = 38 swings (152 ticks), never instant-breaking!
+        final FoliaSyntheticPlayerBridge.LoopbackBotSession session =
+            new FoliaSyntheticPlayerBridge.LoopbackBotSession(null, null, null);
+        final float bareHandStonePerTick = 1.0f / 150.0f;
+        int bareSwings = 0;
+        long tick = 100L;
+        int maxStageSeen = -1;
+        while (bareSwings < 100) {
+            bareSwings++;
+            final boolean broke = FoliaSyntheticPlayerBridge.stepMiningSession(
+                session, null, fakeLevel, stonePos, bareHandStonePerTick, tick, tickBudget
+            );
+            if (broke) {
+                break;
+            }
+            final int stage = FoliaSyntheticPlayerBridge.miningCrackStage(session.miningProgress);
+            assertTrue(stage >= 0 && stage <= 9, "Crack stage must stay within [0, 9], got " + stage);
+            assertTrue(stage >= maxStageSeen, "Crack stage must advance monotonically");
+            maxStageSeen = stage;
+            tick += tickBudget;
+        }
+        assertEquals(38, bareSwings, "Bare-hand stone must require 38 swings at 4-tick cadence");
+        assertEquals(38, session.lastCompletedBreakSwings);
+        assertEquals(9, maxStageSeen, "Slow multi-tick break must traverse up to crack stage 9 before completing");
+        assertNull(session.miningPos, "Completed break must clear active miningPos (S-002)");
+        assertEquals(0.0f, session.miningProgress);
+        assertEquals(-1, session.lastCrackStage);
+        assertEquals(0, session.miningSwingCount);
+
+        // 2. Iron pickaxe on stone (speed=6.0, correct tool -> 6 / (1.5 * 30) = 2/15 per tick) -> 2 swings at 4-tick cadence
+        final float ironPickStonePerTick = 6.0f / 45.0f;
+        assertFalse(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, stonePos, ironPickStonePerTick, 300L, tickBudget
+        ));
+        assertEquals(5, FoliaSyntheticPlayerBridge.miningCrackStage(session.miningProgress));
+        assertTrue(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, stonePos, ironPickStonePerTick, 304L, tickBudget
+        ));
+        assertEquals(2, session.lastCompletedBreakSwings);
+
+        // 3. Efficiency V diamond pickaxe on stone (speed=8 + 26 = 34 -> 34 / 45 per tick) -> breaks in 1 swing at 4-tick cadence
+        final float eff5DiamondStonePerTick = 34.0f / 45.0f;
+        assertTrue(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, stonePos, eff5DiamondStonePerTick, 400L, tickBudget
+        ));
+        assertEquals(1, session.lastCompletedBreakSwings);
+
+        // 4. Target switch resets accumulated progress and swing counter cleanly
+        assertFalse(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, stonePos, 0.1f, 500L, tickBudget
+        ));
+        assertEquals(0.4f, session.miningProgress, 1.0e-5f);
+        assertEquals(1, session.miningSwingCount);
+        assertFalse(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, otherPos, 0.1f, 504L, tickBudget
+        ));
+        assertEquals(otherPos, session.miningPos);
+        assertEquals(0.4f, session.miningProgress, 1.0e-5f, "Switching target must reset prior block progress");
+        assertEquals(1, session.miningSwingCount);
+
+        // 5. Exceeding maxGap (max(12, 4 * 3) = 12 ticks) resets stale progress
+        assertEquals(12L, FoliaSyntheticPlayerBridge.miningMaxGapTicks(tickBudget));
+        assertFalse(FoliaSyntheticPlayerBridge.stepMiningSession(
+            session, null, fakeLevel, otherPos, 0.1f, 504L + 13L, tickBudget
+        ));
+        assertEquals(0.4f, session.miningProgress, 1.0e-5f, "Stale gap > maxGap must reset progress");
+        assertEquals(1, session.miningSwingCount);
+
+        // 6. Explicit clearMiningProgress leaves zero leaked state and bridge read-only helpers fail safe
+        session.clearMiningProgress(null, false);
+        assertNull(session.miningLevel);
+        assertNull(session.miningPos);
+        assertEquals(0.0f, session.miningProgress);
+        assertEquals(Long.MIN_VALUE, session.lastMineGameTick);
+        assertEquals(-1, session.lastCrackStage);
+        assertEquals(0, session.miningSwingCount);
+
+        final FoliaSyntheticPlayerBridge bridge = new FoliaSyntheticPlayerBridge();
+        final UUID unknown = UUID.randomUUID();
+        assertNull(bridge.activeMiningTarget(unknown));
+        assertFalse(bridge.isActivelyMining(unknown));
+        assertEquals(0, bridge.lastBreakSwingCount(unknown));
+    }
+
+    @Test
+    void shutdownContextWithoutRegionWorldDataSkipsOverlayAndHandleDisconnectionWithoutNpe() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        if (io.papermc.paper.configuration.GlobalConfiguration.get() == null) {
+            io.papermc.paper.configuration.GlobalConfigTestingBase.setupGlobalConfigForTest(
+                net.minecraft.core.RegistryAccess.EMPTY
+            );
+        }
+
+        final net.minecraft.server.level.ServerLevel shutdownLevel = mock(net.minecraft.server.level.ServerLevel.class);
+        when(shutdownLevel.getCurrentWorldData()).thenReturn(null);
+        final net.minecraft.server.level.ServerLevel activeLevel = mock(net.minecraft.server.level.ServerLevel.class);
+        when(activeLevel.getCurrentWorldData()).thenReturn(
+            mock(io.papermc.paper.threadedregions.RegionizedWorldData.class)
+        );
+
+        assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(null));
+        assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(shutdownLevel));
+        assertTrue(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(activeLevel));
+
+        final net.minecraft.server.level.ServerPlayer player = mock(net.minecraft.server.level.ServerPlayer.class);
+        when(player.level()).thenReturn(shutdownLevel);
+        when(player.getId()).thenReturn(42);
+        when(player.getScoreboardName()).thenReturn("shutdown_bot");
+        final AtomicInteger disconnectCalls = new AtomicInteger();
+        final AtomicInteger handleDisconnectionCalls = new AtomicInteger();
+        final net.minecraft.network.Connection connection =
+            new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND) {
+                @Override
+                public void disconnect(final net.minecraft.network.chat.Component reason) {
+                    disconnectCalls.incrementAndGet();
+                }
+
+                @Override
+                public void handleDisconnection() {
+                    handleDisconnectionCalls.incrementAndGet();
+                }
+            };
+        final io.netty.channel.embedded.EmbeddedChannel channel = new io.netty.channel.embedded.EmbeddedChannel();
+        final net.minecraft.server.MinecraftServer stoppedServer = mock(net.minecraft.server.MinecraftServer.class);
+        when(stoppedServer.isRunning()).thenReturn(false);
+        when(stoppedServer.isStopped()).thenReturn(true);
+
+        final FoliaSyntheticPlayerBridge.LoopbackBotSession session =
+            new FoliaSyntheticPlayerBridge.LoopbackBotSession(player, connection, channel);
+        session.miningLevel = shutdownLevel;
+        session.miningPos = new net.minecraft.core.BlockPos(16, 64, -8);
+        session.miningProgress = 0.55f;
+        session.lastMineGameTick = 1234L;
+        session.lastCrackStage = 5;
+        session.miningSwingCount = 3;
+
+        // 1. clearMiningProgress must reset fields cleanly without calling destroyBlockProgress when worldData == null
+        session.clearMiningProgress(player, true);
+        assertNull(session.miningLevel);
+        assertNull(session.miningPos);
+        assertEquals(0.0f, session.miningProgress);
+        assertEquals(Long.MIN_VALUE, session.lastMineGameTick);
+        assertEquals(-1, session.lastCrackStage);
+        assertEquals(0, session.miningSwingCount);
+        verify(shutdownLevel, never()).destroyBlockProgress(anyInt(), any(), anyInt());
+
+        // 2. Re-populate mining state and invoke disconnect during shutdown -> skips both destroyBlockProgress and handleDisconnection
+        session.miningLevel = shutdownLevel;
+        session.miningPos = new net.minecraft.core.BlockPos(16, 64, -8);
+        session.miningProgress = 0.75f;
+        session.lastCrackStage = 7;
+        session.disconnect(stoppedServer);
+
+        assertTrue(session.detached.get());
+        assertNull(session.miningLevel);
+        assertNull(session.miningPos);
+        verify(shutdownLevel, never()).destroyBlockProgress(anyInt(), any(), anyInt());
+        assertEquals(1, disconnectCalls.get(), "shutdown disconnect must still close loopback Connection");
+        assertEquals(
+            0,
+            handleDisconnectionCalls.get(),
+            "shutdown disconnect must skip handleDisconnection when region worldData is null"
+        );
     }
 }
