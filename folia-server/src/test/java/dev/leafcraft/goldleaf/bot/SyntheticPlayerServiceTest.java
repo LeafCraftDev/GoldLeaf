@@ -735,19 +735,20 @@ class SyntheticPlayerServiceTest {
             );
         }
 
-        final net.minecraft.server.level.ServerLevel shutdownLevel = mock(net.minecraft.server.level.ServerLevel.class);
-        when(shutdownLevel.getCurrentWorldData()).thenReturn(null);
-        final net.minecraft.server.level.ServerLevel activeLevel = mock(net.minecraft.server.level.ServerLevel.class);
-        when(activeLevel.getCurrentWorldData()).thenReturn(
-            mock(io.papermc.paper.threadedregions.RegionizedWorldData.class)
+        final net.minecraft.server.level.ServerLevel overworld = mock(net.minecraft.server.level.ServerLevel.class);
+        when(overworld.getCurrentWorldData()).thenThrow(
+            new IllegalStateException("World mismatch: expected world but got world_nether")
         );
+        final net.minecraft.server.level.ServerLevel nether = mock(net.minecraft.server.level.ServerLevel.class);
+        when(nether.getCurrentWorldData()).thenReturn(null);
 
+        // canRunWorldDataMutation must inspect TickRegionScheduler without calling Level#getCurrentWorldData
         assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(null));
-        assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(shutdownLevel));
-        assertTrue(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(activeLevel));
+        assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(overworld));
+        assertFalse(FoliaSyntheticPlayerBridge.canRunWorldDataMutation(nether));
 
         final net.minecraft.server.level.ServerPlayer player = mock(net.minecraft.server.level.ServerPlayer.class);
-        when(player.level()).thenReturn(shutdownLevel);
+        when(player.level()).thenReturn(nether);
         when(player.getId()).thenReturn(42);
         when(player.getScoreboardName()).thenReturn("shutdown_bot");
         final AtomicInteger disconnectCalls = new AtomicInteger();
@@ -771,14 +772,14 @@ class SyntheticPlayerServiceTest {
 
         final FoliaSyntheticPlayerBridge.LoopbackBotSession session =
             new FoliaSyntheticPlayerBridge.LoopbackBotSession(player, connection, channel);
-        session.miningLevel = shutdownLevel;
+        session.miningLevel = overworld;
         session.miningPos = new net.minecraft.core.BlockPos(16, 64, -8);
         session.miningProgress = 0.55f;
         session.lastMineGameTick = 1234L;
         session.lastCrackStage = 5;
         session.miningSwingCount = 3;
 
-        // 1. clearMiningProgress must reset fields cleanly without calling destroyBlockProgress when worldData == null
+        // 1. Cross-dimension mining reset (bot portaled world -> world_nether and died) must NEVER throw World mismatch
         session.clearMiningProgress(player, true);
         assertNull(session.miningLevel);
         assertNull(session.miningPos);
@@ -786,11 +787,12 @@ class SyntheticPlayerServiceTest {
         assertEquals(Long.MIN_VALUE, session.lastMineGameTick);
         assertEquals(-1, session.lastCrackStage);
         assertEquals(0, session.miningSwingCount);
-        verify(shutdownLevel, never()).destroyBlockProgress(anyInt(), any(), anyInt());
+        verify(overworld, never()).destroyBlockProgress(anyInt(), any(), anyInt());
+        verify(nether, never()).destroyBlockProgress(anyInt(), any(), anyInt());
 
-        // 2. Re-populate mining state and invoke disconnect during shutdown -> skips both destroyBlockProgress and handleDisconnection
-        session.miningLevel = shutdownLevel;
-        session.miningPos = new net.minecraft.core.BlockPos(16, 64, -8);
+        // 2. Shutdown disconnect with null region worldData skips both destroyBlockProgress and handleDisconnection
+        session.miningLevel = nether;
+        session.miningPos = new net.minecraft.core.BlockPos(-96, 64, -160);
         session.miningProgress = 0.75f;
         session.lastCrackStage = 7;
         session.disconnect(stoppedServer);
@@ -798,7 +800,7 @@ class SyntheticPlayerServiceTest {
         assertTrue(session.detached.get());
         assertNull(session.miningLevel);
         assertNull(session.miningPos);
-        verify(shutdownLevel, never()).destroyBlockProgress(anyInt(), any(), anyInt());
+        verify(nether, never()).destroyBlockProgress(anyInt(), any(), anyInt());
         assertEquals(1, disconnectCalls.get(), "shutdown disconnect must still close loopback Connection");
         assertEquals(
             0,

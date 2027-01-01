@@ -156,8 +156,10 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         }
 
         void clearMiningProgress(final @Nullable ServerPlayer targetPlayer, final boolean clearOverlay) {
-            if (clearOverlay && canRunWorldDataMutation(this.miningLevel) && this.miningPos != null && targetPlayer != null
+            if (clearOverlay && this.miningLevel != null && this.miningPos != null && targetPlayer != null
+                && this.miningLevel == targetPlayer.level()
                 && TickThread.isTickThreadFor(this.miningLevel, this.miningPos)
+                && canRunWorldDataMutation(this.miningLevel)
                 && areBlockAndNeighborsOwnedAndLoaded(this.miningLevel, this.miningPos)) {
                 this.miningLevel.destroyBlockProgress(targetPlayer.getId(), this.miningPos, -1);
             }
@@ -206,7 +208,12 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
     }
 
     static boolean canRunWorldDataMutation(final @Nullable ServerLevel level) {
-        return level != null && level.getCurrentWorldData() != null;
+        if (level == null) {
+            return false;
+        }
+        final io.papermc.paper.threadedregions.RegionizedWorldData current =
+            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
+        return current != null && current.world == level;
     }
 
     private final ConcurrentHashMap<UUID, SyntheticPlayerHandle.PositionSnapshot> attachedPositions =
