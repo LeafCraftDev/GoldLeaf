@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:21:39 -0600
+Subject: [PATCH] GoldLeaf: upfront cross-shard player teleport interception
+
+
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 50c7e46c98fc02da8fe63136e5c59b1a9d98d9d9..34e2c664c583274cd36eb18104c406e807c04440 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -449,6 +449,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public volatile @Nullable String shardReplicaOwner = null;
+     public boolean wasPromotedFromShardReplica = false;
+     public boolean wasCrossShardHandoff = false;
++    public boolean wasCrossShardTeleport = false;
+     // GoldLeaf start - preserve client chunks across TELEPORT_FLAG_SILENT_HALO_TRANSFER (goldleaf-ADR-036)
+     public volatile boolean silentHaloChunkTransfer = false;
+     public volatile it.unimi.dsi.fastutil.longs.@Nullable LongOpenHashSet silentHaloPreservedClientChunks = null;
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 1105b452b5b974e1febd1ecfbb513195d32de727..0e45660bd0cf0de4272b27e99a9686f015c23538 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -524,6 +524,11 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+                 // GoldLeaf end
+                 player.wasCrossShardHandoff = PrepareSpawnTask.this.crossShardHandoff || player.wasPromotedFromShardReplica;
++                player.wasCrossShardTeleport = PrepareSpawnTask.this.inboundPlayerStateTag != null
++                    && PrepareSpawnTask.this.inboundPlayerStateTag.getBooleanOr(
++                        dev.leafcraft.goldleaf.sharding.GoldLeafCrossShardTeleportHelper.NBT_EXPLICIT_TELEPORT,
++                        false
++                    );
+                 PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie);
+                 input.ifPresent(tag -> {
+                     player.loadAndSpawnEnderPearls(tag);
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 00b9c1fe81060ad2b2207329a651d711883b22d0..d641bb453c9155c69cf66647f6b9118c1ac60012 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -317,6 +317,9 @@ public abstract class PlayerList {
+         Component joinMessage = component; // Paper - Adventure
+         if (seamlessShardHandoff) {
+             playerConnection.markSeamlessCrossShardJoin();
++            if (player.wasCrossShardTeleport) {
++                playerConnection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
++            }
+         } else {
+             playerConnection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
+         }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 054d305664e33c6aeff5c7a447d24dd65bc2e0b6..605e4b126d4599990021007b1189cb6f81eb4b38 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -4926,6 +4926,22 @@ public abstract class Entity
+ 
+         // TODO any events that can modify go HERE
+ 
++        // GoldLeaf start - upfront cross-shard player & mounted vehicle teleport interception (GLF-7, goldleaf-ADR-034, goldleaf-ADR-036)
++        if (this instanceof net.minecraft.server.level.ServerPlayer
++            || (!this.isPassenger() && (teleportFlags & TELEPORT_FLAG_TELEPORT_PASSENGERS) != 0L && this.hasExactlyOnePlayerPassenger())) {
++            final dev.leafcraft.goldleaf.sharding.GoldLeafCrossShardTeleportHelper.InterceptOutcome shardOutcome =
++                dev.leafcraft.goldleaf.sharding.GoldLeafCrossShardTeleportHelper.tryInterceptTeleportAsync(
++                    this, destination, pos, yaw, pitch, velocity, teleportFlags, teleportComplete
++                );
++            if (shardOutcome == dev.leafcraft.goldleaf.sharding.GoldLeafCrossShardTeleportHelper.InterceptOutcome.HANDED_OFF) {
++                return true;
++            }
++            if (shardOutcome == dev.leafcraft.goldleaf.sharding.GoldLeafCrossShardTeleportHelper.InterceptOutcome.REJECTED_IN_FLIGHT) {
++                return false;
++            }
++        }
++        // GoldLeaf end - upfront cross-shard player & mounted vehicle teleport interception
++
+         // check for same region
+         if (destination == this.level()
+                 && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(destination, ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkX(pos), ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkZ(pos), 8)

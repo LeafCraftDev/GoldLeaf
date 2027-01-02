@@ -47,6 +47,7 @@ class PluginPreflightAndHazardTest {
         TickHazardMonitor.setActive(false);
         TickHazardMonitor.setBlameObserverForTest(null);
         TickHazardMonitor.setHazardLogObserverForTest(null);
+        TickHazardMonitor.setDiagnosticLogObserverForTest(null);
     }
 
     @Test
@@ -871,6 +872,64 @@ class PluginPreflightAndHazardTest {
             TickHazardMonitor.isExternalCallerFrame("me.lucko.spark.bukkit.BukkitTickStatistics"),
             "External plugin frames must remain attributable"
         );
+    }
+
+    @Test
+    void localityImplicitReadCountsAccuratelyWhileRateLimitingAsyncLogsWithoutPollutingHazardObserver()
+        throws Exception {
+        TickHazardMonitor.resetCounters();
+        final String callerThread = Thread.currentThread().getName();
+        final java.util.List<String> hazardLogs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.List<String> diagLogs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.concurrent.CountDownLatch firstEmit = new java.util.concurrent.CountDownLatch(1);
+        final AtomicReference<String> diagWorkerThread = new AtomicReference<>();
+
+        TickHazardMonitor.setHazardLogObserverForTest(hazardLogs::add);
+        TickHazardMonitor.setDiagnosticLogObserverForTest(msg -> {
+            diagWorkerThread.set(Thread.currentThread().getName());
+            diagLogs.add(msg);
+            firstEmit.countDown();
+        });
+        TickHazardMonitor.setActive(true);
+
+        for (int i = 0; i < 50; i++) {
+            TickHazardMonitor.recordLocalityImplicitRead("Player#testRateLimitedRead", null);
+        }
+
+        assertEquals(50L, TickHazardMonitor.localityImplicitReadCount(),
+            "Every locality implicit read must be counted unconditionally even when logs are throttled");
+        assertTrue(firstEmit.await(5, TimeUnit.SECONDS), "First throttled diagnostic log must emit asynchronously");
+        assertNotNull(diagWorkerThread.get());
+        assertNotEquals(callerThread, diagWorkerThread.get(),
+            "Throttled diagnostic logs must emit off the calling tick thread");
+
+        // Trigger a second distinct API key to confirm per-(kind, apiName) bucketing and flush worker queue
+        final java.util.concurrent.CountDownLatch secondEmit = new java.util.concurrent.CountDownLatch(1);
+        TickHazardMonitor.setDiagnosticLogObserverForTest(msg -> {
+            diagLogs.add(msg);
+            secondEmit.countDown();
+        });
+        TickHazardMonitor.recordLocalityImplicitRead("Player#secondApi", "TestPlugin");
+        assertTrue(secondEmit.await(5, TimeUnit.SECONDS), "Distinct API key must emit its own initial log");
+
+        assertEquals(51L, TickHazardMonitor.localityImplicitReadCount());
+        assertEquals(2, diagLogs.size(),
+            "Rate limiter must emit exactly once per (kind, apiName) within the 60s window, got: " + diagLogs);
+        assertTrue(diagLogs.get(0).contains("LOCALITY_IMPLICIT_READ: Player#testRateLimitedRead"),
+            "Unexpected first diagnostic log: " + diagLogs.get(0));
+        assertTrue(diagLogs.get(0).contains("PluginPreflightAndHazardTest"),
+            "Allowed emission must resolve external caller via StackWalker, got: " + diagLogs.get(0));
+        assertTrue(hazardLogs.isEmpty(),
+            "Locality diagnostic logs must never pollute [GoldLeaf-Hazard] observer: " + hazardLogs);
+
+        // resetCounters() must clear rate-limiter state so tests remain isolated
+        TickHazardMonitor.resetCounters();
+        assertEquals(0L, TickHazardMonitor.localityImplicitReadCount());
+        final java.util.concurrent.CountDownLatch postResetEmit = new java.util.concurrent.CountDownLatch(1);
+        TickHazardMonitor.setDiagnosticLogObserverForTest(msg -> postResetEmit.countDown());
+        TickHazardMonitor.recordLocalityImplicitRead("Player#testRateLimitedRead", "PostResetCaller");
+        assertTrue(postResetEmit.await(5, TimeUnit.SECONDS),
+            "resetCounters() must clear rate-limiter buckets for isolated subsequent tests");
     }
 
     private static byte[] compileFixtureClass(final Path tempDir, final String fqcn, final String source)

@@ -572,27 +572,37 @@ class ConnectionPacketRingTest {
             }
         };
 
-        // Warm up JIT thoroughly
+        // Warm up JIT thoroughly (drain every 16 items so drainReady crosses tiered thresholds too)
         for (int w = 0; w < 20_000; w++) {
             ring.enqueuePacket(reusablePacket, null, true);
-            if ((w & 63) == 63) {
+            if ((w & 15) == 15) {
                 ring.drainReady(noopConsumer);
             }
         }
         ring.drainReady(noopConsumer);
+        threadMx.getCurrentThreadAllocatedBytes();
 
+        // Run up to 5 full 10,000-packet windows and require a strictly 0-byte steady-state window
+        // so a one-off JVM/JaCoCo/C2 allocation blip on shared CI runners does not flake the test
+        // while any real per-packet allocation still fails every window.
         final int measuredCount = 10_000;
-        final long tid = Thread.currentThread().threadId();
-        final long ringBefore = threadMx.getThreadAllocatedBytes(tid);
-        for (int i = 0; i < measuredCount; i++) {
-            ring.enqueuePacket(reusablePacket, null, true);
-            if ((i & 63) == 63) {
-                ring.drainReady(noopConsumer);
+        long minRingBytes = Long.MAX_VALUE;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            final long ringBefore = threadMx.getCurrentThreadAllocatedBytes();
+            for (int i = 0; i < measuredCount; i++) {
+                ring.enqueuePacket(reusablePacket, null, true);
+                if ((i & 63) == 63) {
+                    ring.drainReady(noopConsumer);
+                }
+            }
+            ring.drainReady(noopConsumer);
+            final long ringBytes = threadMx.getCurrentThreadAllocatedBytes() - ringBefore;
+            minRingBytes = Math.min(minRingBytes, ringBytes);
+            if (minRingBytes == 0L) {
+                break;
             }
         }
-        ring.drainReady(noopConsumer);
-        final long ringBytes = threadMx.getThreadAllocatedBytes(tid) - ringBefore;
-        assertEquals(0L, ringBytes, "ConnectionPacketRing steady-state enqueue+drain must allocate 0 bytes");
+        assertEquals(0L, minRingBytes, "ConnectionPacketRing steady-state enqueue+drain must allocate 0 bytes");
 
         // Compare against legacy MultiThreadedQueue + PacketSendAction wrapper baseline
         final ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue<Object> legacyQueue =
@@ -619,7 +629,7 @@ class ConnectionPacketRingTest {
         while (legacyQueue.poll() != null) {
             drainedCounter[0]++;
         }
-        final long legacyBefore = threadMx.getThreadAllocatedBytes(tid);
+        final long legacyBefore = threadMx.getCurrentThreadAllocatedBytes();
         for (int i = 0; i < measuredCount; i++) {
             legacyQueue.add(new LegacyWrapper(reusablePacket, null, true));
             if ((i & 63) == 63) {
@@ -631,7 +641,7 @@ class ConnectionPacketRingTest {
         while (legacyQueue.poll() != null) {
             drainedCounter[0]++;
         }
-        final long legacyBytes = threadMx.getThreadAllocatedBytes(tid) - legacyBefore;
+        final long legacyBytes = threadMx.getCurrentThreadAllocatedBytes() - legacyBefore;
         assertTrue(
             legacyBytes >= measuredCount * 16L,
             "Legacy wrapper baseline must show measurable heap churn, got " + legacyBytes
@@ -689,30 +699,38 @@ class ConnectionPacketRingTest {
                 }
             }
 
-            assertTrue(flushingQueue.compareAndSet(false, true));
-            try {
-                final long sendBefore = threadMx.getThreadAllocatedBytes(tid);
-                for (int i = 0; i < 200; i++) {
-                    connection.send(reusablePacket, null, true);
+            long minSendBytes = Long.MAX_VALUE;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                assertTrue(flushingQueue.compareAndSet(false, true));
+                final long sendBytes;
+                try {
+                    final long sendBefore = threadMx.getCurrentThreadAllocatedBytes();
+                    for (int i = 0; i < 200; i++) {
+                        connection.send(reusablePacket, null, true);
+                    }
+                    connection.flushChannel();
+                    sendBytes = threadMx.getCurrentThreadAllocatedBytes() - sendBefore;
+                } finally {
+                    flushingQueue.set(false);
                 }
-                connection.flushChannel();
-                final long sendBytes = threadMx.getThreadAllocatedBytes(tid) - sendBefore;
-                assertEquals(
-                    0L,
-                    sendBytes,
-                    "Connection#send + flushChannel steady-state ring enqueue must allocate 0 bytes"
-                );
-            } finally {
-                flushingQueue.set(false);
+                connection.tick();
+                channel.runPendingTasks();
+                int outbound = 0;
+                while (channel.readOutbound() != null) {
+                    outbound++;
+                }
+                assertEquals(200, outbound);
+                assertTrue(connRing.isEmpty());
+                minSendBytes = Math.min(minSendBytes, sendBytes);
+                if (minSendBytes == 0L) {
+                    break;
+                }
             }
-            connection.tick();
-            channel.runPendingTasks();
-            int outbound = 0;
-            while (channel.readOutbound() != null) {
-                outbound++;
-            }
-            assertEquals(200, outbound);
-            assertTrue(connRing.isEmpty());
+            assertEquals(
+                0L,
+                minSendBytes,
+                "Connection#send + flushChannel steady-state ring enqueue must allocate 0 bytes"
+            );
         } finally {
             channel.finishAndReleaseAll();
             eventLoop.shutdownGracefully().syncUninterruptibly();

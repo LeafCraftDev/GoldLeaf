@@ -522,6 +522,8 @@ public final class GoldLeafShardEngine implements
     private volatile @Nullable BiConsumer<String, byte[]> historyApplyRpcListener;
     private volatile @Nullable Executor offTickExecutor;
     private final CrowdOffloadCoordinator crowdOffloadCoordinator = new CrowdOffloadCoordinator();
+    private final ConcurrentHashMap<String, AtomicInteger> pendingOutboundHandoffsSinceHeartbeat =
+        new ConcurrentHashMap<>();
     private final LongAdder crowdOffloadSyncsReceived = new LongAdder();
     private final LongAdder crowdOffloadSyncsRejected = new LongAdder();
     private final LongAdder starAggregatedKinematicsRelayed = new LongAdder();
@@ -1642,6 +1644,9 @@ public final class GoldLeafShardEngine implements
         }
         this.inFlightHandoffUntilMs.put(playerId, now + this.config.handoffCooldownMs);
         this.disconnectSaveSuppressUntilMs.put(playerId, now + DISCONNECT_SAVE_SUPPRESSION_TTL_MS);
+        this.pendingOutboundHandoffsSinceHeartbeat
+            .computeIfAbsent(targetShardId, ignored -> new AtomicInteger())
+            .incrementAndGet();
         final String worldId = GoldLeafShardLeaseTable.resolveWorldId(world);
         final int shift = effectiveRegionChunkShift();
         this.sectionLastHandoffMs.put(
@@ -1690,6 +1695,302 @@ public final class GoldLeafShardEngine implements
             return null;
         }
         return entry.target();
+    }
+
+    @Override
+    public RegionMigrationHook.TeleportRouteOverride resolveCrowdOffloadTeleportTarget(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final int destChunkX,
+        final int destChunkZ
+    ) {
+        if (this.closed.get() || playerId == null) {
+            return RegionMigrationHook.TeleportRouteOverride.NONE;
+        }
+        final String worldId = GoldLeafShardLeaseTable.resolveWorldId(world);
+        final int shift = effectiveRegionChunkShift();
+        final int sectionX = destChunkX >> shift;
+        final int sectionZ = destChunkZ >> shift;
+        final long now = this.clockMs.getAsLong();
+        final GoldLeafShardPeerTransport.CrowdOffloadSync roster =
+            this.crowdOffloadCoordinator.getActiveRoster(worldId, sectionX, sectionZ, now);
+        if (roster == null || roster.offloadShardIds().isEmpty()) {
+            return RegionMigrationHook.TeleportRouteOverride.NONE;
+        }
+        final GoldLeafShardLeaseTable.RegionLeaseRecord activeLease =
+            this.leaseTable.getActiveLease(worldId, sectionX, sectionZ);
+        if (activeLease == null
+            || !activeLease.ownerShardId().equals(roster.primaryShardId())
+            || activeLease.leaseEpoch() != roster.leaseEpoch()) {
+            return RegionMigrationHook.TeleportRouteOverride.NONE;
+        }
+
+        final String localId = this.leaseTable.localNodeId();
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        final int softPlayerCap = Math.max(1, placement.softPlayerCap);
+        final double msptSoftCeiling = placement.msptSoftCeiling > 0.0D ? placement.msptSoftCeiling : 40.0D;
+        final long maxHeartbeatAgeMs =
+            Math.max(1L, placement.heartbeatIntervalMs) * Math.max(1, placement.heartbeatMissThreshold);
+        final PlayerProxyBinding binding = this.playerProxyBindings.get(playerId);
+        final String preferredLocale = normalizeLocaleGroup(
+            binding != null ? binding.localeGroup() : this.config.localeGroup
+        );
+        final int maxPlayersPerOffload = Math.max(1, roster.maxPlayersPerOffload());
+        final String primaryId = roster.primaryShardId();
+
+        // Case 1: Local shard is an active 0x1E offload member for this section.
+        // Keep teleports local while healthy & unsaturated instead of bouncing back to the primary.
+        if (!localId.equals(primaryId) && roster.offloadShardIds().contains(localId)) {
+            final boolean localUnsaturated = !this.draining.get()
+                && this.lastLocalActivePlayers < maxPlayersPerOffload
+                && this.lastLocalMsptMean < msptSoftCeiling;
+            if (localUnsaturated) {
+                return RegionMigrationHook.TeleportRouteOverride.KEEP_LOCAL;
+            }
+            final List<String> spillCandidates = new ArrayList<>(roster.offloadShardIds().size() + 1);
+            spillCandidates.add(primaryId);
+            for (final String offloadId : roster.offloadShardIds()) {
+                if (!localId.equals(offloadId) && !primaryId.equals(offloadId)) {
+                    spillCandidates.add(offloadId);
+                }
+            }
+            final String spillTarget = this.selectBestCrowdOffloadPeer(
+                spillCandidates,
+                localId,
+                preferredLocale,
+                maxPlayersPerOffload,
+                false,
+                Integer.MAX_VALUE,
+                now,
+                maxHeartbeatAgeMs
+            );
+            return spillTarget != null
+                ? RegionMigrationHook.TeleportRouteOverride.routeRemote(spillTarget)
+                : RegionMigrationHook.TeleportRouteOverride.KEEP_LOCAL;
+        }
+
+        // Case 2: Local shard is the primary lease owner with an active 0x1E offload roster.
+        if (localId.equals(primaryId)) {
+            final boolean primaryHealthyAndUnsaturated = !this.draining.get()
+                && this.lastLocalActivePlayers < softPlayerCap
+                && this.lastLocalMsptMean < msptSoftCeiling;
+            final String offloadTarget = this.selectBestCrowdOffloadPeer(
+                roster.offloadShardIds(),
+                localId,
+                preferredLocale,
+                maxPlayersPerOffload,
+                primaryHealthyAndUnsaturated,
+                Math.max(0, this.lastLocalActivePlayers),
+                now,
+                maxHeartbeatAgeMs
+            );
+            return offloadTarget != null
+                ? RegionMigrationHook.TeleportRouteOverride.routeRemote(offloadTarget)
+                : RegionMigrationHook.TeleportRouteOverride.KEEP_LOCAL;
+        }
+
+        // Case 3: Local shard is neither primary nor an offload member (e.g., wilderness -> /spawn).
+        final PeerShardHealth primaryHealth = this.peerHeartbeats.get(primaryId);
+        final int primaryEffectivePlayers = this.effectivePeerPlayerCount(primaryId, primaryHealth);
+        final double primaryMspt = primaryHealth != null
+            ? primaryHealth.heartbeat().msptMeanMicros() / 1_000.0D
+            : 0.0D;
+        final boolean primaryHealthyAndUnsaturated = !this.isCrowdOffloadPeerUnavailable(primaryId, now, maxHeartbeatAgeMs)
+            && primaryEffectivePlayers < softPlayerCap
+            && primaryMspt < msptSoftCeiling;
+        final String offloadTarget = this.selectBestCrowdOffloadPeer(
+            roster.offloadShardIds(),
+            localId,
+            preferredLocale,
+            maxPlayersPerOffload,
+            primaryHealthyAndUnsaturated,
+            primaryEffectivePlayers,
+            now,
+            maxHeartbeatAgeMs
+        );
+        return offloadTarget != null
+            ? RegionMigrationHook.TeleportRouteOverride.routeRemote(offloadTarget)
+            : RegionMigrationHook.TeleportRouteOverride.NONE;
+    }
+
+    private boolean isCrowdOffloadPeerUnavailable(
+        final String peerId,
+        final long now,
+        final long maxHeartbeatAgeMs
+    ) {
+        if (peerId == null || peerId.isBlank() || this.isProxyPeerId(peerId)) {
+            return true;
+        }
+        final GoldLeafShardPeerTransport.ShardMemberRecord member = this.knownShardMembers.get(peerId);
+        if (member != null && member.state() != GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE) {
+            return true;
+        }
+        final PeerShardHealth health = this.peerHeartbeats.get(peerId);
+        return health != null
+            && (health.heartbeat().isDraining() || (now - health.receivedAtMs()) > maxHeartbeatAgeMs);
+    }
+
+    private int effectivePeerPlayerCount(
+        final String peerId,
+        final @Nullable PeerShardHealth health
+    ) {
+        final int hbPlayers = health != null ? Math.max(0, health.heartbeat().activePlayers()) : 0;
+        final AtomicInteger pending = this.pendingOutboundHandoffsSinceHeartbeat.get(peerId);
+        final int pendingCount = pending != null ? Math.max(0, pending.get()) : 0;
+        return hbPlayers + pendingCount;
+    }
+
+    private @Nullable String selectBestCrowdOffloadPeer(
+        final List<String> candidateShardIds,
+        final String localId,
+        final String preferredLocale,
+        final int maxPlayersPerOffload,
+        final boolean ownerHealthyAndUnsaturated,
+        final int ownerEffectivePlayers,
+        final long now,
+        final long maxHeartbeatAgeMs
+    ) {
+        final boolean hasLocalePref = !"global".equals(preferredLocale);
+        String bestSamePop = null;
+        double bestSamePopHeadroom = Double.NEGATIVE_INFINITY;
+        int bestSamePopPlayers = Integer.MAX_VALUE;
+        String bestGlobal = null;
+        double bestGlobalHeadroom = Double.NEGATIVE_INFINITY;
+        int bestGlobalPlayers = Integer.MAX_VALUE;
+
+        for (final String shardId : candidateShardIds) {
+            if (shardId == null || shardId.isBlank() || localId.equals(shardId)) {
+                continue;
+            }
+            if (this.isCrowdOffloadPeerUnavailable(shardId, now, maxHeartbeatAgeMs)) {
+                continue;
+            }
+            final PeerShardHealth health = this.peerHeartbeats.get(shardId);
+            final int players = this.effectivePeerPlayerCount(shardId, health);
+            if (players >= maxPlayersPerOffload) {
+                continue;
+            }
+            if (ownerHealthyAndUnsaturated && players >= ownerEffectivePlayers) {
+                continue;
+            }
+            final double mspt = health != null ? health.heartbeat().msptMeanMicros() / 1_000.0D : 0.0D;
+            final int weightMilli = health != null
+                ? Math.max(1, health.heartbeat().capacityWeightMilli())
+                : ShardPlacementPolicy.DEFAULT_CAPACITY_WEIGHT_MILLI;
+            final double headroom = ((maxPlayersPerOffload - players) * (weightMilli / 1_000.0D))
+                - (mspt * 0.25D);
+            final String shardLocale = health != null
+                ? normalizeLocaleGroup(health.heartbeat().localeGroup())
+                : "global";
+            if (hasLocalePref && preferredLocale.equals(shardLocale) && headroom > bestSamePopHeadroom) {
+                bestSamePopHeadroom = headroom;
+                bestSamePop = shardId;
+                bestSamePopPlayers = players;
+            }
+            if (headroom > bestGlobalHeadroom) {
+                bestGlobalHeadroom = headroom;
+                bestGlobal = shardId;
+                bestGlobalPlayers = players;
+            }
+        }
+        if (bestSamePop != null && bestGlobal != null && !bestSamePop.equals(bestGlobal)) {
+            final int halfCap = Math.max(1, maxPlayersPerOffload / 2);
+            if (bestSamePopPlayers >= halfCap && (bestSamePopPlayers - bestGlobalPlayers) >= 24) {
+                return bestGlobal;
+            }
+        }
+        return bestSamePop != null ? bestSamePop : bestGlobal;
+    }
+
+    @Override
+    public @Nullable String resolvePreRoutedRemoteShard(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final int destChunkX,
+        final int destChunkZ
+    ) {
+        if (this.closed.get() || playerId == null) {
+            return null;
+        }
+        final String worldId = GoldLeafShardLeaseTable.resolveWorldId(world);
+        final int shift = effectiveRegionChunkShift();
+        final int sectionX = destChunkX >> shift;
+        final int sectionZ = destChunkZ >> shift;
+        // Only pre-route genuinely unleased sections (existing remote leases are handled by RegionShardFence).
+        if (this.leaseTable.getActiveLease(worldId, sectionX, sectionZ) != null) {
+            return null;
+        }
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        final ShardPlacementPolicy.PolicyMode mode = ShardPlacementPolicy.PolicyMode.parse(placement.policy);
+        if (mode == ShardPlacementPolicy.PolicyMode.NONE) {
+            return null;
+        }
+        final int regionX = destChunkX >> 5;
+        final int regionZ = destChunkZ >> 5;
+        // Preserve 32x32 .lca region affinity when another section of the same region is already leased.
+        if (resolveActivePrimaryOwnerForRegion(worldId, regionX, regionZ) != null) {
+            return null;
+        }
+        final String localId = this.leaseTable.localNodeId();
+        final List<ShardPlacementPolicy.StaticTerritory> territories = toPolicyStaticTerritories(placement);
+        final List<ShardPlacementPolicy.ShardCandidate> allHealthy = this.collectHealthyPlacementCandidates();
+        final Set<String> healthyIds = new HashSet<>(allHealthy.size() * 2);
+        for (final ShardPlacementPolicy.ShardCandidate candidate : allHealthy) {
+            if (candidate.active()) {
+                healthyIds.add(candidate.shardId());
+            }
+        }
+        for (final ShardPlacementPolicy.StaticTerritory territory : territories) {
+            if (territory.matches(worldId, regionX, regionZ)) {
+                final String target = territory.primaryShardId();
+                if (localId.equals(target)) {
+                    return null;
+                }
+                if (healthyIds.contains(target)) {
+                    return target;
+                }
+                if (mode == ShardPlacementPolicy.PolicyMode.STATIC) {
+                    return null;
+                }
+                break;
+            }
+        }
+        if (mode == ShardPlacementPolicy.PolicyMode.STATIC) {
+            return null;
+        }
+        // For E-HRW pre-routing, restrict remote candidates to confirmed shard peers (0x1D heartbeat
+        // or 0x1F shard membership) so static proxy/controller entries in sharding.peers are never targeted.
+        final List<ShardPlacementPolicy.ShardCandidate> verifiedShards = new ArrayList<>(allHealthy.size());
+        for (final ShardPlacementPolicy.ShardCandidate candidate : allHealthy) {
+            final String id = candidate.shardId();
+            if (localId.equals(id)
+                || this.peerHeartbeats.containsKey(id)
+                || this.knownShardMembers.containsKey(id)) {
+                verifiedShards.add(candidate);
+            }
+        }
+        if (verifiedShards.size() <= 1) {
+            return null;
+        }
+        final PlayerProxyBinding binding = this.playerProxyBindings.get(playerId);
+        final String requestingLocale = binding != null ? binding.localeGroup() : this.config.localeGroup;
+        final String selected = ShardPlacementPolicy.selectPrimaryForRegion(
+            worldId,
+            regionX,
+            regionZ,
+            requestingLocale,
+            null,
+            verifiedShards,
+            List.of(),
+            Math.max(1, placement.softPlayerCap),
+            placement.msptSoftCeiling > 0.0D ? placement.msptSoftCeiling : 40.0D
+        );
+        return (selected == null || selected.isBlank() || localId.equals(selected)) ? null : selected;
+    }
+
+    @Override
+    public boolean isPlayerHandoffInFlight(final UUID playerId) {
+        return this.isPlayerInHandoff(playerId);
     }
 
     @Override
@@ -3162,6 +3463,7 @@ public final class GoldLeafShardEngine implements
             return;
         }
         this.peerHeartbeats.put(hb.nodeId(), new PeerShardHealth(hb, now));
+        this.pendingOutboundHandoffsSinceHeartbeat.remove(hb.nodeId());
         this.heartbeatsReceived.increment();
     }
 
@@ -5467,6 +5769,7 @@ public final class GoldLeafShardEngine implements
         this.rebalanceImbalanceSinceMs.clear();
         this.sectionLastRebalanceMs.clear();
         this.sectionLastHandoffMs.clear();
+        this.pendingOutboundHandoffsSinceHeartbeat.clear();
         this.crowdOffloadCoordinator.clear();
         this.transport.close();
     }

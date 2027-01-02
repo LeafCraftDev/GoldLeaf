@@ -141,6 +141,110 @@ public interface RegionMigrationHook {
     }
 
     /**
+     * Outcome of evaluating an active {@code 0x1E} Shared-World Crowd Offload roster for an
+     * explicit player teleport destination ({@code goldleaf-ADR-036} §3.3.2).
+     */
+    enum TeleportRouteDecision {
+        /** No active crowd-offload override applies; fall through to lease/pre-route lookup. */
+        NONE,
+        /** An active crowd-offload roster applies and the local shard retains the teleport. */
+        KEEP_LOCAL,
+        /** An active crowd-offload roster selected a specific remote shard identifier. */
+        ROUTE_REMOTE
+    }
+
+    /**
+     * Immutable routing override returned by {@link #resolveCrowdOffloadTeleportTarget}.
+     *
+     * @param decision      routing decision
+     * @param targetShardId non-blank target shard ID iff {@code decision == ROUTE_REMOTE}
+     */
+    record TeleportRouteOverride(TeleportRouteDecision decision, @Nullable String targetShardId) {
+        public static final TeleportRouteOverride NONE =
+            new TeleportRouteOverride(TeleportRouteDecision.NONE, null);
+        public static final TeleportRouteOverride KEEP_LOCAL =
+            new TeleportRouteOverride(TeleportRouteDecision.KEEP_LOCAL, null);
+
+        public TeleportRouteOverride {
+            Objects.requireNonNull(decision, "decision");
+            if (decision == TeleportRouteDecision.ROUTE_REMOTE) {
+                if (targetShardId == null || targetShardId.isBlank()) {
+                    throw new IllegalArgumentException("targetShardId must not be blank for ROUTE_REMOTE");
+                }
+            } else if (targetShardId != null) {
+                throw new IllegalArgumentException("targetShardId must be null unless ROUTE_REMOTE");
+            }
+        }
+
+        public static TeleportRouteOverride routeRemote(final String targetShardId) {
+            Objects.requireNonNull(targetShardId, "targetShardId");
+            return new TeleportRouteOverride(TeleportRouteDecision.ROUTE_REMOTE, targetShardId);
+        }
+    }
+
+    /**
+     * Resolves a {@code 0x1E} Shared-World Crowd Offload routing decision for an explicit player
+     * teleport targeting {@code (destChunkX, destChunkZ)} ({@code goldleaf-ADR-036} §3.3.2,
+     * {@code S-004}, {@code S-005}).
+     *
+     * <p>Evaluated prior to {@link RegionShardFence#isRemoteLeasedSection} so players hosted on an
+     * active offload shard are not bounced back to an overloaded primary, and teleports into hot
+     * sections (such as {@code /spawn}) fan out across the primary and active {@code 0x1E} offload
+     * peers.</p>
+     *
+     * @param world      destination server level, if available
+     * @param playerId   teleporting player UUID
+     * @param destChunkX destination chunk X coordinate
+     * @param destChunkZ destination chunk Z coordinate
+     * @return crowd-offload routing override, or {@link TeleportRouteOverride#NONE}
+     */
+    default TeleportRouteOverride resolveCrowdOffloadTeleportTarget(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final int destChunkX,
+        final int destChunkZ
+    ) {
+        return TeleportRouteOverride.NONE;
+    }
+
+    /**
+     * Resolves a placement-policy-selected remote target shard for an explicit player teleport
+     * targeting an <em>unleased</em> destination chunk {@code (destChunkX, destChunkZ)} so distant
+     * teleports pre-route directly to the intended owning shard without loading or claiming the
+     * region locally on the source shard ({@code goldleaf-ADR-036}, {@code S-005}).
+     *
+     * <p>Returns {@code null} if the section is already leased locally, no placement policy is
+     * active, the local shard is the selected owner, or no healthy remote peer is available.</p>
+     *
+     * @param world      destination server level, if available
+     * @param playerId   teleporting player UUID
+     * @param destChunkX destination chunk X coordinate
+     * @param destChunkZ destination chunk Z coordinate
+     * @return remote target shard identifier, or {@code null} to keep local handling
+     */
+    default @Nullable String resolvePreRoutedRemoteShard(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final int destChunkX,
+        final int destChunkZ
+    ) {
+        return null;
+    }
+
+    /**
+     * Returns {@code true} when an outbound cross-shard handoff for {@code playerId} is already
+     * in flight on this shard (within its handoff cooldown window) so duplicate teleport or border
+     * triggers can fail closed without re-emitting conflicting handoffs ({@code goldleaf-ADR-034},
+     * {@code S-004}).
+     *
+     * @param playerId player UUID to check
+     * @return {@code true} if an outbound handoff is currently in flight
+     */
+    default boolean isPlayerHandoffInFlight(final UUID playerId) {
+        return false;
+    }
+
+    /**
      * Returns {@code true} when this shard recently handed {@code playerId} off to a peer shard
      * and the origin disconnect path should suppress writing {@code playerdata}, {@code stats},
      * and {@code advancements} so it cannot overwrite newer destination-shard state on shared

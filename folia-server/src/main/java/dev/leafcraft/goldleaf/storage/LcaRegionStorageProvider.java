@@ -279,6 +279,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         if (TickThread.isTickThread()) {
             throw new IllegalStateException("S-005 violation: readChunkVoxelsDirectOffTick called on tick thread");
         }
+        return readChunkVoxelsDirectInternal(chunkX, chunkZ);
+    }
+
+    private int @Nullable [][] readChunkVoxelsDirectInternal(final int chunkX, final int chunkZ) throws IOException {
         if (!this.isRegionVoxelStorage || this.closed.get()) {
             return null;
         }
@@ -348,36 +352,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         }
         try {
             if (this.isRegionVoxelStorage) {
-                final LcaRegionReader.DirectOffHeapChunkView view = this.storage.readDirectOffHeapChunkView(
-                    chunkX,
-                    chunkZ,
-                    LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
-                );
-                if (view == null) {
-                    return;
-                }
-                final int sectionCount = view.sectionCount();
-                if (sectionCount <= 0) {
-                    return;
-                }
-                final int[][] sections = new int[sectionCount][4096];
-                for (int s = 0; s < sectionCount; s++) {
-                    final int uniform = view.resolveUniformRuntimeStateId(s);
-                    if (uniform >= 0) {
-                        if (uniform != 0) {
-                            java.util.Arrays.fill(sections[s], uniform);
-                        }
-                        continue;
-                    }
-                    final io.github.dailystruggle.anvil.LcaBlockSection.OffHeapSectionSlice slice =
-                        view.trySliceOffHeapSection(s);
-                    if (slice != null) {
-                        io.github.dailystruggle.anvil.LcaSectionBacking.fromOffHeapSectionSlice(
-                            slice, id -> id != 0, id -> false, id -> false
-                        ).materializeEphemeralStateIds(sections[s], null);
-                    }
-                }
-                pitr.stageChunkVoxelsOffTick(this.worldId, chunkX, chunkZ, sections);
+                // Record dirty coordinate only (~24 B) instead of eagerly unpacking int[24][4096]
+                // (393 KiB/chunk) on every .lca save; GoldLeaf-PitrWorker reads each coalesced
+                // dirty chunk once in region-grouped batch order at epoch flush (goldleaf-ADR-054).
+                pitr.stageDirtyChunkOffTick(this.worldId, chunkX, chunkZ);
                 // Layer 1 (block entities / containers + chunk biomes metadata) PITR staging (ADR-054)
                 final byte[] rawChunkNbt = readChunkNbtPayload(chunkX, chunkZ);
                 if (rawChunkNbt != null && rawChunkNbt.length > 0) {
@@ -1695,22 +1673,36 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
 
     @Override
     public void close() throws IOException {
-        this.closed.set(true);
-        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
-        if (engine != null && !this.subscribedRemoteRegions.isEmpty()) {
-            for (final long regionKey : this.subscribedRemoteRegions) {
-                engine.unsubscribeFromRegion(
-                    this.worldId,
-                    CoordinateUtils.getChunkX(regionKey),
-                    CoordinateUtils.getChunkZ(regionKey)
-                );
+        try {
+            if (this.isRegionVoxelStorage && !this.closed.get()) {
+                final GoldLeafPitrService pitr = GoldLeafPitrService.global();
+                if (pitr.isActive()) {
+                    // RegionShutdownThread extends TickThread after halting region schedulers; read
+                    // directly so shutdown flushes dirty PITR chunks without tripping live-tick S-005.
+                    pitr.flushDirtyChunksForWorldOffTick(
+                        this.worldId,
+                        (ignoredWorld, cx, cz) -> readChunkVoxelsDirectInternal(cx, cz)
+                    );
+                }
             }
+        } finally {
+            this.closed.set(true);
+            final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+            if (engine != null && !this.subscribedRemoteRegions.isEmpty()) {
+                for (final long regionKey : this.subscribedRemoteRegions) {
+                    engine.unsubscribeFromRegion(
+                        this.worldId,
+                        CoordinateUtils.getChunkX(regionKey),
+                        CoordinateUtils.getChunkZ(regionKey)
+                    );
+                }
+            }
+            this.subscribedRemoteRegions.clear();
+            if (this.isRegionVoxelStorage) {
+                LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
+                VramChunkTierCache.global().invalidateWorld(this.worldId);
+            }
+            this.storage.close();
         }
-        this.subscribedRemoteRegions.clear();
-        if (this.isRegionVoxelStorage) {
-            LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
-            VramChunkTierCache.global().invalidateWorld(this.worldId);
-        }
-        this.storage.close();
     }
 }

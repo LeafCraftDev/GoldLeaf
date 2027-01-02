@@ -32,6 +32,11 @@ __pycache__/
 .goldleaf-native-cache/
 .atlas-swap/
 /site-build/
+/docs-site/node_modules/
+/docs-site/.astro/
+/docs-site/build/
+/docs-site/src/assets/
+/docs-site/public/
 /scripts/out/
 /libraries/
 /logs/

@@ -1,0 +1,112 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+
+const CANONICAL_ORIGIN = 'https://docs.leafcraft.net/goldleaf/';
+const OG_IMAGE = 'https://leafcraft.net/assets/img/GoldLeaf_icon.svg';
+
+const baseRaw = import.meta.env.BASE_URL || '/';
+const baseClean = baseRaw.endsWith('/') ? baseRaw : `${baseRaw}/`;
+let relPath = Astro.url.pathname;
+if (baseClean !== '/' && relPath.startsWith(baseClean)) {
+  relPath = relPath.slice(baseClean.length);
+} else if (relPath.startsWith('/')) {
+  relPath = relPath.slice(1);
+}
+if (relPath && !relPath.endsWith('/')) {
+  relPath = `${relPath}/`;
+}
+const canonicalUrl = `${CANONICAL_ORIGIN}${relPath}`;
+const isHome = relPath === '' || relPath === 'index.html/';
+
+const entry = Astro.locals.starlightRoute?.entry;
+const pageTitle = entry?.data?.title || 'GoldLeaf Docs';
+const siteTitle = 'GoldLeaf Docs';
+const fullTitle = pageTitle === siteTitle ? siteTitle : `${pageTitle} | ${siteTitle}`;
+const description =
+  entry?.data?.description ||
+  'Documentation for GoldLeaf, a multithreaded Minecraft 26.3+ (Java 25) server built on Paper and Folia that runs Paper and Folia plugins together with .lca storage and native worldgen.';
+
+const homeJsonLd = isHome
+  ? JSON.stringify(
+      {
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'GoldLeaf',
+        alternateName: 'GoldLeaf Minecraft Server',
+        applicationCategory: 'GameApplication',
+        operatingSystem: 'Linux, Windows, macOS',
+        softwareRequirements: 'Java 25 (OpenJDK 25), Minecraft 26.3+',
+        softwareVersion: '26.3-beta.1',
+        license: 'https://www.gnu.org/licenses/gpl-3.0.en.html',
+        url: 'https://leafcraft.net/mc/goldleaf/',
+        downloadUrl: 'https://github.com/LeafCraftDev/GoldLeaf/releases',
+        codeRepository: 'https://github.com/LeafCraftDev/GoldLeaf',
+        documentation: CANONICAL_ORIGIN,
+        description:
+          'Multithreaded Minecraft 26.3+ (Java 25) server built on Paper and Folia that runs Paper and Folia plugins together across CPU cores with native .lca world storage and CPU/GPU worldgen acceleration.',
+        author: {
+          '@type': 'Organization',
+          name: 'LeafCraft',
+          url: 'https://leafcraft.net/',
+        },
+      },
+      null,
+      2
+    )
+  : null;
+
+// Strip Starlight's default canonical/og:url so docs.leafcraft.net/goldleaf/ is always the sole canonical.
+const filteredHead = (Astro.locals.starlightRoute?.head || []).filter(
+  (tag) =>
+    !(tag.tag === 'link' && tag.attrs?.rel === 'canonical') &&
+    !(tag.tag === 'meta' && tag.attrs?.property === 'og:url') &&
+    !(tag.tag === 'meta' && tag.attrs?.property === 'og:image') &&
+    !(tag.tag === 'meta' && tag.attrs?.name === 'twitter:card')
+);
+if (Astro.locals.starlightRoute) {
+  Astro.locals.starlightRoute.head = filteredHead;
+}
+---
+
+<Default {...Astro.props}><slot /></Default>
+<link rel="canonical" href={canonicalUrl} />
+<meta property="og:url" content={canonicalUrl} />
+<meta property="og:image" content={OG_IMAGE} />
+<meta name="twitter:card" content="summary" />
+<meta name="twitter:title" content={fullTitle} />
+<meta name="twitter:description" content={description} />
+{homeJsonLd && <script type="application/ld+json" set:html={homeJsonLd} />}
+
+<script>
+  const blocks = Array.from(document.querySelectorAll('pre.mermaid'));
+  if (blocks.length > 0) {
+    const sources = blocks.map((el) => el.textContent || '');
+    const renderMermaid = async () => {
+      const { default: mermaid } = await import('mermaid');
+      const isLight = document.documentElement.dataset.theme === 'light';
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: isLight ? 'default' : 'dark',
+        securityLevel: 'strict',
+      });
+      for (let i = 0; i < blocks.length; i++) {
+        const el = blocks[i];
+        const src = sources[i];
+        try {
+          const { svg } = await mermaid.render(`goldleaf-mermaid-${i}-${Date.now()}`, src);
+          el.innerHTML = svg;
+          el.removeAttribute('data-processed');
+        } catch (err) {
+          console.error('Mermaid render failed:', err);
+        }
+      }
+    };
+    renderMermaid();
+    const observer = new MutationObserver((mutations) => {
+      if (mutations.some((m) => m.attributeName === 'data-theme')) {
+        renderMermaid();
+      }
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+</script>
